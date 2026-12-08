@@ -32,6 +32,7 @@ from app.db import *
 from app.shop import *
 from app.auth import *
 from app.auth import _effective_client_ip, _is_private_ip, _get_auth_protection_config, _is_permanently_blocked_ip
+from app.auth import _peer_ip, _trusted_proxies, _trust_proxy_headers, basic_auth_verified_user
 from app import titles
 from app.utils import *
 from app.library import *
@@ -1858,8 +1859,13 @@ def _resolve_save_sync_user():
         if not auth or not auth.username or not auth.password:
             return None, 'Save sync requires username/password authentication.', 401
 
-        user = User.query.filter_by(user=auth.username).first()
-        if user is None or not check_password_hash(user.password, auth.password):
+        # Go through basic_auth so IP blocks, lockout counting and auth logging
+        # apply. Any failure before the password verifies (blocked IP, unknown
+        # user, wrong password) gets the same generic 401 so the response does
+        # not reveal whether the account exists or the password was right.
+        basic_auth(request)
+        user = basic_auth_verified_user()
+        if user is None:
             return None, 'Invalid save sync credentials.', 401
 
     if bool(getattr(user, 'frozen', False)):
@@ -2626,14 +2632,52 @@ def _block_permanent_blacklist_requests():
     return None
 
 
+_proxy_trust_warning_lock = threading.Lock()
+_proxy_trust_warning_logged = False
+
+
+@app.before_request
+def _warn_untrusted_local_proxy_once():
+    """Log once when requests arrive from a loopback/private peer without proxy trust.
+
+    Behind a reverse proxy on the same host or network, every client then shares
+    the proxy's address: lockouts become global, IP/country blocks never match
+    and all clients count as private. Behaviour is unchanged; this only warns.
+    """
+    global _proxy_trust_warning_logged
+    if _proxy_trust_warning_logged:
+        return None
+    try:
+        peer = _peer_ip()
+        if not peer or not _is_private_ip(peer):
+            return None
+        settings = load_settings()
+        if _trust_proxy_headers(settings) and _trusted_proxies(settings):
+            return None
+        with _proxy_trust_warning_lock:
+            if _proxy_trust_warning_logged:
+                return None
+            _proxy_trust_warning_logged = True
+        logger.warning(
+            'Request received from local/private address %s and reverse proxy trust is not configured. '
+            'If AeroFoil runs behind a reverse proxy, every client will appear as this address: '
+            'auth lockouts apply to all clients at once, IP and country blocks never match, and all '
+            'clients are treated as private. Set security.trusted_proxies and enable '
+            'security.trust_proxy_headers.',
+            peer,
+        )
+    except Exception:
+        pass
+    return None
+
+
+_FROZEN_NOTICE_SHOP_PATHS = ('/', '/api/shop/sections', '/api/frozen/notice')
+
+
 @app.before_request
 def _block_frozen_web_ui():
     """Frozen accounts should only see the MOTD page in the web UI."""
     try:
-        # Let Tinfoil/Cyberfoil flows be handled by tinfoil_access.
-        if _is_shop_client_request():
-            return None
-
         if not current_user.is_authenticated:
             return None
 
@@ -2643,7 +2687,12 @@ def _block_frozen_web_ui():
         path = request.path or '/'
         if path.startswith('/static/'):
             return None
-        if path in ('/login', '/logout'):
+        if path in ('/login', '/logout', '/api/frozen/notice'):
+            return None
+        # Let Tinfoil/Cyberfoil render the frozen notice via tinfoil_access.
+        # Client detection is header-based (spoofable), so only the notice
+        # paths are exempt; every other route stays blocked for frozen users.
+        if path in _FROZEN_NOTICE_SHOP_PATHS and _is_shop_client_request():
             return None
 
         message = (getattr(current_user, 'frozen_message', None) or '').strip() or 'Account is frozen.'
@@ -2673,6 +2722,18 @@ _transfer_finalize_timers = {}
 
 _TRANSFER_FINALIZE_GRACE_S = 30
 _ACTIVE_TRANSFER_STALE_S = 300
+
+
+def _verified_request_user():
+    """Return the session user, or the user whose basic-auth password was
+    verified earlier in this request. Never trusts a bare username taken from
+    the Authorization header."""
+    try:
+        if current_user.is_authenticated:
+            return current_user
+    except Exception:
+        pass
+    return basic_auth_verified_user()
 
 
 def _get_request_user():
@@ -3104,10 +3165,11 @@ def _request_has_cheat_access():
             return bool(current_user.has_access('cheats'))
     except Exception:
         pass
-    username = _get_request_user()
-    if username:
-        user = User.query.filter_by(user=username).first()
-        return bool(user and user.has_access('cheats'))
+    # Only a password-verified identity may carry per-user permissions; a bare
+    # username in the Authorization header proves nothing.
+    user = basic_auth_verified_user()
+    if user is not None:
+        return bool(user.has_access('cheats'))
     # A public shop has no per-user identity to apply a user permission to.
     return bool((app_settings.get('shop') or {}).get('public', False))
 
@@ -3775,9 +3837,9 @@ def tinfoil_access(f):
             if not auth_success:
                 # If the account is frozen, return safe empty responses so clients can display the MOTD.
                 try:
-                    if is_shop_client and request.path in ('/', '/api/shop/sections', '/api/frozen/notice'):
-                        username = _get_request_user()
-                        frozen_user = User.query.filter_by(user=username).first() if username else None
+                    if is_shop_client and request.path in _FROZEN_NOTICE_SHOP_PATHS:
+                        # Only reveal frozen state once the password has been verified.
+                        frozen_user = _verified_request_user()
                         if frozen_user is not None and bool(getattr(frozen_user, 'frozen', False)):
                             message = (getattr(frozen_user, 'frozen_message', None) or '').strip() or 'Account is frozen.'
                             if request.path == '/api/shop/sections':
@@ -3829,17 +3891,14 @@ def tinfoil_access(f):
 
         # Auth success: block frozen accounts from accessing the library.
         try:
-            frozen_user = None
-            if current_user.is_authenticated:
-                frozen_user = current_user
-            else:
-                username = _get_request_user()
-                frozen_user = User.query.filter_by(user=username).first() if username else None
+            # Only a session user or a password-verified basic-auth user; never a
+            # bare username from the Authorization header.
+            frozen_user = _verified_request_user()
             if frozen_user is not None and bool(getattr(frozen_user, 'frozen', False)):
                 message = (getattr(frozen_user, 'frozen_message', None) or '').strip() or 'Account is frozen.'
 
                 # Allow safe empty responses for the shop root + sections.
-                if is_shop_client and request.path in ('/', '/api/shop/sections', '/api/frozen/notice'):
+                if is_shop_client and request.path in _FROZEN_NOTICE_SHOP_PATHS:
                     if request.path == '/api/shop/sections':
                         placeholder_item = {
                             'name': 'Account frozen',
@@ -4091,13 +4150,7 @@ def index():
 
     # Frozen accounts: web UI should only show the MOTD message.
     try:
-        frozen_user = None
-        if current_user.is_authenticated:
-            frozen_user = current_user
-        else:
-            auth = request.authorization
-            username = auth.username if auth and auth.username else None
-            frozen_user = User.query.filter_by(user=username).first() if username else None
+        frozen_user = _verified_request_user()
 
         if frozen_user is not None and bool(getattr(frozen_user, 'frozen', False)):
             message = (getattr(frozen_user, 'frozen_message', None) or '').strip() or 'Account is frozen.'

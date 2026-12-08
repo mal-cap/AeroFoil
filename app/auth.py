@@ -1,4 +1,4 @@
-from flask import Blueprint, render_template, redirect, url_for, request, jsonify
+from flask import Blueprint, render_template, redirect, url_for, request, jsonify, g
 from flask_login import login_user, login_required, logout_user, current_user
 from werkzeug.security import generate_password_hash, check_password_hash
 from functools import wraps
@@ -26,6 +26,31 @@ _AUTH_FAILURE_BURST_WINDOW_S = 1.5
 _admin_exists_cache_lock = threading.Lock()
 _admin_exists_cache = {'value': None, 'ts': 0.0}
 _ADMIN_EXISTS_CACHE_TTL_S = 30
+_dummy_password_hash_lock = threading.Lock()
+_dummy_password_hash = None
+
+# Client-facing message for any credential failure. The detailed reason
+# (unknown user vs. wrong password) is only logged server-side so the
+# response cannot be used to enumerate accounts.
+GENERIC_AUTH_FAILURE_MESSAGE = 'Invalid username or password.'
+
+
+def _get_dummy_password_hash():
+    global _dummy_password_hash
+    with _dummy_password_hash_lock:
+        if _dummy_password_hash is None:
+            _dummy_password_hash = generate_password_hash('aerofoil-dummy-password', method='scrypt')
+        return _dummy_password_hash
+
+
+def _dummy_password_check(password):
+    """Spend the same hashing work as a real check so unknown users are not
+    distinguishable from known users by response time."""
+    try:
+        check_password_hash(_get_dummy_password_hash(), str(password or ''))
+    except Exception:
+        pass
+    return False
 
 
 def _invalidate_admin_exists_cache():
@@ -380,7 +405,10 @@ def admin_account_created():
             _admin_exists_cache['ts'] = time.time()
         return bool(exists)
     except Exception:
-        return False
+        # Fail closed: a transient DB error must never reopen unauthenticated
+        # setup mode (first-admin signup).
+        logger.exception('Failed to check whether an admin account exists; assuming one does.')
+        return True
 
 
 def _setup_complete(settings: dict) -> bool:
@@ -626,9 +654,20 @@ def roles_required(roles: list, require_all=False):
     return _roles_required
 
 def basic_auth(request):
+    """Verify HTTP basic auth credentials for shop-style clients.
+
+    Returns (success, error, is_admin). When the password verifies, the user is
+    stored on ``g.basic_auth_user`` (even if the account is then denied for
+    being frozen or lacking access) so callers can tell verified identities
+    apart from usernames merely claimed in the Authorization header.
+    """
     success = True
     error = ''
     is_admin = False
+    try:
+        g.pop('basic_auth_user', None)
+    except Exception:
+        pass
     settings = {}
     try:
         settings = load_settings()
@@ -659,8 +698,10 @@ def basic_auth(request):
     password = auth.password
     user = User.query.filter_by(user=username).first()
     if user is None:
+        _dummy_password_check(password)
         success = False
-        error = f'Unknown user "{username}".'
+        error = GENERIC_AUTH_FAILURE_MESSAGE
+        logger.warning(f'Shop auth failed: unknown user {username}')
         _log_login_event('shop_auth_failed_unknown_user', username=username, ok=False, status_code=401, window_s=30)
         if _should_count_failure(client_ip, username=username, password=password):
             lockout_triggered, _ = _record_auth_failure(client_ip, auth_config)
@@ -669,30 +710,49 @@ def basic_auth(request):
     
     elif not check_password_hash(user.password, password):
         success = False
-        error = f'Incorrect password for user "{username}".'
+        error = GENERIC_AUTH_FAILURE_MESSAGE
+        logger.warning(f'Shop auth failed: incorrect password for user {username}')
         _log_login_event('shop_auth_failed_bad_password', username=username, ok=False, status_code=401, window_s=30)
         if _should_count_failure(client_ip, username=username, password=password):
             lockout_triggered, _ = _record_auth_failure(client_ip, auth_config)
             if lockout_triggered:
                 _log_login_event('shop_auth_lockout_activated', username=username, ok=False, status_code=429, window_s=10)
 
-    elif getattr(user, 'frozen', False):
-        success = False
-        message = (getattr(user, 'frozen_message', None) or '').strip()
-        error = message if message else 'Account is frozen.'
-        _log_login_event('shop_auth_denied_frozen', username=username, ok=False, status_code=403, window_s=60)
-
-    elif not user.has_shop_access():
-        success = False
-        error = f'User "{username}" does not have access to the shop.'
-        _log_login_event('shop_auth_denied_no_access', username=username, ok=False, status_code=403, window_s=60)
-
     else:
-        is_admin = user.has_admin_access()
-        _clear_auth_failures(client_ip)
-        # Basic auth may be sent on every request; dedupe to avoid log spam.
-        _log_login_event('shop_auth_success', username=username, ok=True, status_code=200, window_s=60)
+        # Password verified: only now may account-specific state be revealed.
+        _mark_basic_auth_verified(user)
+        if getattr(user, 'frozen', False):
+            success = False
+            message = (getattr(user, 'frozen_message', None) or '').strip()
+            error = message if message else 'Account is frozen.'
+            _log_login_event('shop_auth_denied_frozen', username=username, ok=False, status_code=403, window_s=60)
+
+        elif not user.has_shop_access():
+            success = False
+            error = f'User "{username}" does not have access to the shop.'
+            _log_login_event('shop_auth_denied_no_access', username=username, ok=False, status_code=403, window_s=60)
+
+        else:
+            is_admin = user.has_admin_access()
+            _clear_auth_failures(client_ip)
+            # Basic auth may be sent on every request; dedupe to avoid log spam.
+            _log_login_event('shop_auth_success', username=username, ok=True, status_code=200, window_s=60)
     return success, error, is_admin
+
+
+def _mark_basic_auth_verified(user):
+    try:
+        g.basic_auth_user = user
+    except Exception:
+        pass
+
+
+def basic_auth_verified_user():
+    """Return the user whose password basic_auth verified during this request, if any."""
+    try:
+        return g.get('basic_auth_user')
+    except Exception:
+        return None
 
 auth_blueprint = Blueprint('auth', __name__)
 
@@ -766,6 +826,12 @@ def init_user_from_environment(environment_name, admin=False):
                 return
 
         create_or_update_user(username, password, admin_access, shop_access, backup_access, cheat_access)
+        if admin_access:
+            # Environment-provisioned installs must never fall back into setup mode.
+            try:
+                set_security_settings({'setup_complete': True})
+            except Exception:
+                logger.exception('Failed to mark setup complete after creating admin from environment.')
 
 def init_users(app):
     with app.app_context():
@@ -822,6 +888,7 @@ def login():
     # check if the user actually exists
     # take the user-supplied password, hash it, and compare it to the hashed password in the database
     if not user:
+        _dummy_password_check(password)
         logger.warning(f'Incorrect login for user {username}')
         _log_login_event('login_failed_unknown_user', username=username, ok=False, status_code=401, window_s=15)
         if _should_count_failure(client_ip, username=username, password=password):
@@ -1174,27 +1241,32 @@ def reset_user_password():
 @access_required('admin')
 def signup_post():
     signup_success = True
-    data = request.json
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'success': False, 'error': 'Invalid request body.'}), 400
 
-    username = data['user']
-    password = data['password']
-    admin_access = data['admin_access']
+    username = str(data.get('user') or '').strip()
+    password = data.get('password')
+    admin_access = data.get('admin_access')
+    if not username or not password or admin_access is None:
+        return jsonify({'success': False, 'error': 'Missing user, password or admin_access.'}), 400
     max_rating = normalize_max_rating(data.get('max_rating'))
     if admin_access:
         shop_access = True
         backup_access = True
         cheat_access = True
     else:
-        shop_access = data['shop_access']
-        backup_access = data['backup_access']
+        shop_access = data.get('shop_access')
+        backup_access = data.get('backup_access')
         cheat_access = data.get('cheat_access', True)
+        if shop_access is None or backup_access is None:
+            return jsonify({'success': False, 'error': 'Missing shop_access or backup_access.'}), 400
 
     user = User.query.filter_by(user=username).first() # if this returns a user, then the user already exists in database
     
     if user: # if a user is found, we want to redirect back to signup page so user can try again
         logger.error(f'Error creating user {username}, user already exists')
-        # Todo redirect to incoming page or return success: false
-        return redirect(url_for('auth.signup'))
+        return jsonify({'success': False, 'error': 'Username already exists.'}), 409
     
     existing_admin = admin_account_created()
     if not existing_admin and not admin_access:

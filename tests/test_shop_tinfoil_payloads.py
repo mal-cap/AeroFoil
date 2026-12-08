@@ -134,6 +134,7 @@ class ShopTinfoilPayloadTests(unittest.TestCase):
                 patch('app.app.app_settings', {'shop': shop_settings}),
                 patch('app.app.basic_auth', return_value=(False, 'Account frozen by admin.', False)),
                 patch('app.app.User', fake_user_model),
+                patch('app.app.basic_auth_verified_user', return_value=frozen_user),
             ):
                 response = protected_endpoint()
 
