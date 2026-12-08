@@ -184,16 +184,14 @@ def remove_library_complete(app, watcher, path):
 
 def init_libraries(app, watcher, paths):
     with app.app_context():
-        # delete non existing libraries
-        for library in get_libraries():
-            path = library.path
-            if not os.path.exists(path):
-                logger.warning(f"Library {path} no longer exists, deleting from database.")
-                # Use the complete removal function for consistency
-                remove_library_complete(app, watcher, path)
-
         # add libraries and start watchdog
         for path in paths:
+            # A missing path at startup is usually a mount that is not ready yet.
+            # Never delete its settings or database rows here; only explicit
+            # admin removal does that. Skip it until the path is available.
+            if not os.path.exists(path):
+                logger.warning(f"Library {path} is not accessible at startup; skipping watch and scan. Its settings and database entries are kept.")
+                continue
             # Check if library already exists in database
             existing_library = Libraries.query.filter_by(path=path).first()
             if not existing_library:
@@ -1189,6 +1187,13 @@ def _get_file_signature(filepath):
         ))
     return signature or None
 
+def _is_signature_duplicate(old_signature, dest_signature):
+    # Only a duplicate when the destination already holds every app in the
+    # source file; a partial overlap (e.g. a bundle vs a base-only file) is not.
+    if not old_signature or not dest_signature:
+        return False
+    return set(old_signature).issubset(set(dest_signature))
+
 def _get_nsz_keys_file():
     return KEYS_FILE if os.path.exists(KEYS_FILE) else None
 
@@ -1815,7 +1820,7 @@ def organize_library(dry_run=False, verbose=False, detail_limit=200):
                     old_signature = _get_file_signature(old_path)
                     dest_signature = _get_file_signature(dest_path)
                     if old_signature and dest_signature:
-                        signature_match = bool(old_signature.intersection(dest_signature))
+                        signature_match = _is_signature_duplicate(old_signature, dest_signature)
                     try:
                         old_size = os.path.getsize(old_path) if os.path.exists(old_path) else None
                         dest_size = os.path.getsize(dest_path)
@@ -1823,6 +1828,10 @@ def organize_library(dry_run=False, verbose=False, detail_limit=200):
                         old_size = None
                         dest_size = None
 
+                    if signature_match and dry_run:
+                        results['skipped'] += 1
+                        add_detail(f"Plan delete duplicate: {old_path} (already at {dest_path}).")
+                        continue
                     if signature_match:
                         existing_entry = Files.query.filter_by(filepath=dest_path).first()
                         if existing_entry:
@@ -1978,7 +1987,7 @@ def organize_files(filepaths, dry_run=False, verbose=False, detail_limit=200):
                 old_signature = _get_file_signature(old_path)
                 dest_signature = _get_file_signature(dest_path)
                 if old_signature and dest_signature:
-                    signature_match = bool(old_signature.intersection(dest_signature))
+                    signature_match = _is_signature_duplicate(old_signature, dest_signature)
                 try:
                     old_size = os.path.getsize(old_path) if os.path.exists(old_path) else None
                     dest_size = os.path.getsize(dest_path)
@@ -1986,6 +1995,10 @@ def organize_files(filepaths, dry_run=False, verbose=False, detail_limit=200):
                     old_size = None
                     dest_size = None
 
+                if signature_match and dry_run:
+                    results['skipped'] += 1
+                    add_detail(f"Plan delete duplicate: {old_path} (already at {dest_path}).")
+                    continue
                 if signature_match:
                     existing_entry = Files.query.filter_by(filepath=dest_path).first()
                     if existing_entry:
@@ -2283,6 +2296,13 @@ def delete_orphaned_addons(dry_run=False, verbose=False, detail_limit=200):
     )
     return results
 
+def _app_has_file_on_disk(app):
+    for file_entry in list(getattr(app, 'files', None) or []):
+        filepath = getattr(file_entry, 'filepath', None)
+        if filepath and os.path.exists(filepath):
+            return True
+    return False
+
 def delete_older_updates(dry_run=False, verbose=False, detail_limit=200):
     results = _new_delete_results()
     detail_count = 0
@@ -2303,9 +2323,17 @@ def delete_older_updates(dry_run=False, verbose=False, detail_limit=200):
         if len(update_apps) <= 1:
             continue
 
-        latest_app = max(update_apps, key=lambda app: _safe_int(app.app_version))
+        # Keep the newest update that actually has a file on disk; never keep
+        # a stale row while deleting the only real copy.
+        on_disk_updates = [app for app in update_apps if _app_has_file_on_disk(app)]
+        if not on_disk_updates:
+            continue
+        latest_app = max(on_disk_updates, key=lambda app: _safe_int(app.app_version))
         for app in update_apps:
             if app.id == latest_app.id:
+                continue
+            if _safe_int(app.app_version) >= _safe_int(latest_app.app_version):
+                # Newer (or same) version that is not on disk: not "older".
                 continue
             remaining_detail_limit = max(0, detail_limit - detail_count)
             partial_results = _delete_target_apps(
@@ -2366,9 +2394,15 @@ def delete_duplicates(dry_run=False, verbose=False, detail_limit=200):
         if len(app_files_list) <= 1:
             continue
 
+        # Only a file that is actually on disk may be kept; otherwise a stale
+        # row could be "kept" while the only real copy is deleted.
+        on_disk_files = [f for f in app_files_list if os.path.exists(f.filepath)]
+        if not on_disk_files:
+            add_detail(f"Skip {app.app_id} v{app.app_version}: no linked file exists on disk.")
+            continue
+        keeper = max(on_disk_files, key=lambda file_entry: file_rank(app, file_entry))
         ordered = sorted(app_files_list, key=lambda file_entry: file_rank(app, file_entry), reverse=True)
-        keeper = ordered[0]
-        duplicates = ordered[1:]
+        duplicates = [f for f in ordered if f is not keeper]
         add_detail(
             f"Keep {app.app_id} v{app.app_version}: {keeper.filepath} "
             f"(ext={keeper.extension or ''}, size={_safe_int(keeper.size)})."

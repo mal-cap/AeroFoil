@@ -1876,7 +1876,8 @@ def _resolve_save_sync_user():
     return user, None, None
 
 
-def _save_sync_user_dir(user):
+def _save_sync_legacy_user_key(user):
+    # Historical folder naming: sanitized username, which is not unique per user.
     user_name = str(getattr(user, 'user', '') or '').strip()
     user_key = secure_filename(user_name)
     user_id = getattr(user, 'id', None)
@@ -1884,8 +1885,51 @@ def _save_sync_user_dir(user):
         user_key = secure_filename(str(user_id))
     if not user_key:
         user_key = 'unknown'
+    return user_key
 
-    return os.path.join(SAVE_SYNC_DIR, user_key)
+
+def _save_sync_id_user_key(user_id):
+    # secure_filename() strips leading underscores, so no legacy username folder
+    # can ever be named like this: id-based folders cannot collide with them.
+    return f'_user-{int(user_id)}'
+
+
+def _save_sync_legacy_key_owner_ids(legacy_key):
+    # Returns the ids of every user mapping to legacy_key, or None if unknown.
+    try:
+        return [u.id for u in User.query.all() if _save_sync_legacy_user_key(u) == legacy_key]
+    except Exception as e:
+        logger.warning(f'Save sync: could not list users to check legacy save folder ownership: {e}')
+        return None
+
+
+def _save_sync_migrate_legacy_user_dir(user, user_dir):
+    legacy_key = _save_sync_legacy_user_key(user)
+    legacy_dir = os.path.join(SAVE_SYNC_DIR, legacy_key)
+    if os.path.exists(user_dir) or not os.path.isdir(legacy_dir):
+        return
+    owner_ids = _save_sync_legacy_key_owner_ids(legacy_key)
+    if owner_ids != [user.id]:
+        logger.warning(
+            f'Save sync: legacy save folder "{legacy_key}" is shared by several users or its owner '
+            f'cannot be confirmed; leaving it untouched for user id {user.id}.'
+        )
+        return
+    try:
+        os.rename(legacy_dir, user_dir)
+        logger.info(f'Save sync: moved legacy save folder "{legacy_key}" to "{os.path.basename(user_dir)}".')
+    except OSError as e:
+        logger.warning(f'Save sync: failed to move legacy save folder "{legacy_key}": {e}')
+
+
+def _save_sync_user_dir(user):
+    user_id = getattr(user, 'id', None)
+    if user_id is None:
+        return os.path.join(SAVE_SYNC_DIR, _save_sync_legacy_user_key(user))
+
+    user_dir = os.path.join(SAVE_SYNC_DIR, _save_sync_id_user_key(user_id))
+    _save_sync_migrate_legacy_user_dir(user, user_dir)
+    return user_dir
 
 
 def _normalize_save_id(raw_save_id):
@@ -2433,7 +2477,7 @@ def on_library_change(events):
         deleted_paths = []
         for event in modified_events:
             if event.type == 'moved':
-                moved_outside_library = not event.dest_path or not event.dest_path.startswith(event.directory)
+                moved_outside_library = not event.dest_path or not is_path_within(event.dest_path, event.directory)
                 if moved_outside_library:
                     deleted_paths.append(event.src_path)
                     continue

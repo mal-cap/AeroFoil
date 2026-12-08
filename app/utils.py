@@ -165,6 +165,17 @@ def is_wrapped_content_path(path):
 def is_supported_content_path(path):
     return get_supported_content_extension(path) is not None
 
+def is_path_within(path, root):
+    """Return True when path equals root or lies inside it (path-boundary aware)."""
+    if not path or not root:
+        return False
+    try:
+        norm_path = os.path.normcase(os.path.normpath(os.path.abspath(str(path))))
+        norm_root = os.path.normcase(os.path.normpath(os.path.abspath(str(root))))
+        return os.path.commonpath([norm_path, norm_root]) == norm_root
+    except ValueError:
+        return False
+
 def safe_write_json(path, data, **dump_kwargs):
     with _json_write_lock:
         dirpath = os.path.dirname(path) or "."
