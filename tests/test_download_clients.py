@@ -2824,7 +2824,42 @@ class ManagedCompletionStateTests(unittest.TestCase):
         ok, message = remove_duplicate_download("dup-active")
 
         self.assertFalse(ok)
-        self.assertIn("Still downloading", message)
+        self.assertIn("Still in the download client", message)
+        delete_mock.assert_not_called()
+
+    @patch("app.downloads.manager._delete_download_payload", return_value=(True, None))
+    @patch("app.downloads.manager.load_settings", return_value={})
+    @patch("app.downloads.manager._get_download_activity_snapshot", return_value={
+        "active_by_protocol": {"torrent": {"items": []}},
+        "completed_by_protocol": {"torrent": {"items": [{"name": "Example Release", "path": "X:\\fixture-root\\downloads\\Example Release"}]}},
+    })
+    @patch("app.downloads.manager._state_lock")
+    @patch("app.downloads.manager._state", {
+        "duplicates": [{"id": "dup-seeding", "path": "X:\\fixture-root\\downloads\\Example Release"}],
+    })
+    def test_remove_duplicate_download_refuses_while_seeding(self, _lock, _snapshot, _settings, delete_mock):
+        with patch("app.downloads.manager._state_loaded", True):
+            ok, message = remove_duplicate_download("dup-seeding")
+
+        self.assertFalse(ok)
+        self.assertIn("seeding", message)
+        delete_mock.assert_not_called()
+
+    @patch("app.downloads.manager._delete_download_payload", return_value=(True, None))
+    @patch("app.downloads.manager.load_settings", return_value={})
+    @patch("app.downloads.manager._get_download_activity_snapshot", return_value={
+        "active_by_protocol": {"torrent": {"items": [], "client_cfg": {"download_path": "X:\\fixture-root\\downloads"}}},
+        "completed_by_protocol": {},
+    })
+    @patch("app.downloads.manager._state_lock")
+    @patch("app.downloads.manager._state", {
+        "duplicates": [{"id": "dup-root", "path": "X:\\fixture-root\\downloads"}],
+    })
+    def test_remove_duplicate_download_never_deletes_the_shared_download_folder(self, _lock, _snapshot, _settings, delete_mock):
+        with patch("app.downloads.manager._state_loaded", True):
+            ok, _message = remove_duplicate_download("dup-root")
+
+        self.assertFalse(ok)
         delete_mock.assert_not_called()
 
     @patch("app.downloads.manager._state_lock")

@@ -1918,6 +1918,7 @@ def _add_qbittorrent(url, username, password, download_url, torrent_content, cat
     if resp.status_code not in (200, 202):
         return False, f"qBittorrent returned {resp.status_code}.", None
     add_response_text = str(resp.text or "").strip()
+    reported_hash = None
     if add_response_text and add_response_text.lower() not in ("ok", "ok."):
         accepted = False
         if add_response_text.startswith("{") and add_response_text.endswith("}"):
@@ -1931,13 +1932,16 @@ def _add_qbittorrent(url, username, password, download_url, torrent_content, cat
                 failure_count = add_payload.get("failure_count")
                 if isinstance(added_ids, list) and len(added_ids) > 0:
                     accepted = True
+                    if len(added_ids) == 1:
+                        reported_hash = str(added_ids[0] or "").strip().lower() or None
                 if not accepted and isinstance(success_count, int) and success_count > 0:
                     accepted = True
                 if accepted and isinstance(failure_count, int) and failure_count < 0:
                     accepted = False
         if not accepted:
             return False, f"qBittorrent rejected torrent add: {add_response_text}", None
-    torrent_hash = _extract_magnet_hash(download_url) if download_url else None
+    # Newer qBittorrent releases report the added torrent's ID directly.
+    torrent_hash = (_extract_magnet_hash(download_url) if download_url else None) or reported_hash
     if torrent_hash:
         resolved_hash = None
         for _ in range(10):
@@ -1999,7 +2003,11 @@ def _add_qbittorrent(url, username, password, download_url, torrent_content, cat
             return False, no_match_error, None
         _resume_qbittorrent(session, base, torrent_hash, timeout_seconds)
     elif not torrent_hash:
-        return False, "qBittorrent did not report the added torrent.", None
+        # qBittorrent accepted the torrent, so it is downloading whether or not its hash
+        # was found. Reporting failure would leave it untracked; AeroFoil matches it by
+        # name and adopts its hash on a later queue poll instead.
+        logger.warning("qBittorrent accepted the torrent but its hash could not be resolved: %s", expected_name or "")
+        return True, "qBittorrent accepted torrent.", None
     elif exclude_russian and torrent_hash:
         _exclude_qbittorrent_russian(session, base, torrent_hash, timeout_seconds)
     return True, "qBittorrent accepted torrent.", torrent_hash
@@ -2514,7 +2522,10 @@ def _list_completed_qbittorrent(url, username, password, category, download_path
                 completed.append({
                     "hash": torrent_hash,
                     "path": content_path,
-                    "name": name
+                    "name": name,
+                    # For a multi-file torrent without its own folder, content_path
+                    # *is* the shared save folder; the manager must not clean it up.
+                    "save_path": save_path,
                 })
     return completed
 

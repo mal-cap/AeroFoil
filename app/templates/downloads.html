@@ -102,6 +102,7 @@
 <script>
     let downloadsPollTimer = null;
     let hasLoadedQueueState = false;
+    let queueStateRequest = null;
     let hasLoadedActiveDownloads = false;
     const downloadUiVisibility = {{ download_ui_visibility|tojson }};
     const activeDownloadsColumnCount = 7
@@ -173,7 +174,10 @@
         if (!hasLoadedQueueState) {
             body.html(`<tr><td colspan="${queueColumnCount}" class="text-muted">Loading...</td></tr>`);
         }
-        $.getJSON('/api/downloads/queue', function (result) {
+        if (queueStateRequest) {
+            return;
+        }
+        queueStateRequest = $.getJSON('/api/downloads/queue', function (result) {
             if (!result['success']) {
                 $('#downloadsQueueStatus').text('Failed to load queue state.');
                 body.html(`<tr><td colspan="${queueColumnCount}" class="text-danger">Failed to load queue state.</td></tr>`);
@@ -184,9 +188,12 @@
             const pending = state['pending'] || [];
             const duplicates = state['duplicates'] || [];
             const warnings = state['warnings'] || [];
-            const running = state['running'] ? 'running' : 'idle';
-            const lastRun = state['last_run'] ? new Date(state['last_run'] * 1000).toLocaleString() : 'never';
-            $('#downloadsQueueStatus').text(`Queue state: ${formatStatusLabel(running)}. Last check: ${lastRun}. Pending: ${pending.length}.`);
+            const activity = state['running'] ? 'Searching' : (state['checking'] ? 'Checking downloads' : 'Idle');
+            const formatTime = value => value ? new Date(value * 1000).toLocaleString() : 'never';
+            $('#downloadsQueueStatus').text(
+                `Queue state: ${activity}. Last download check: ${formatTime(state['last_check'])}. `
+                + `Last automatic search: ${formatTime(state['last_run'])}. Pending: ${pending.length}.`
+            );
             if (Array.isArray(warnings) && warnings.length) {
                 capabilityNotice.removeClass('d-none').text(warnings.join(' '));
             } else {
@@ -195,7 +202,6 @@
             body.empty();
             if (!pending.length) {
                 body.html(`<tr><td colspan="${queueColumnCount}" class="text-muted">No pending downloads.</td></tr>`);
-                return;
             }
             pending.forEach(item => {
                 const row = $('<tr></tr>');
@@ -224,6 +230,13 @@
             });
             renderDuplicates(duplicates);
             hasLoadedQueueState = true;
+        }).fail(function () {
+            $('#downloadsQueueStatus').text('Failed to load queue state.');
+            if (!hasLoadedQueueState) {
+                body.html(`<tr><td colspan="${queueColumnCount}" class="text-danger">Failed to load queue state.</td></tr>`);
+            }
+        }).always(function () {
+            queueStateRequest = null;
         });
     }
 
@@ -460,6 +473,9 @@
                 }
                 loadQueueState();
                 loadActiveDownloads();
+            },
+            error: function () {
+                showDownloadsAlert('Check failed: the server did not respond.', 'danger');
             },
             complete: function () {
                 $('#checkDownloadsBtn').prop('disabled', false);

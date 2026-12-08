@@ -32,9 +32,14 @@ from app.utils import get_supported_content_extension, is_supported_content_path
 logger = logging.getLogger("downloads.manager")
 
 _state_lock = threading.Lock()
+# Serializes completion checks (scheduler, manual button, search job) so two passes
+# never import the same download at once.
+_check_lock = threading.Lock()
 _state = {
     "running": False,
     "last_run": 0.0,
+    "checking": False,
+    "last_check": 0.0,
     "pending": {},  # key -> info
     "completed": set(),
     "completed_identities": set(),
@@ -358,6 +363,7 @@ def _serialize_downloads_state_locked():
     return {
         "running": False,
         "last_run": float(_state.get("last_run") or 0.0),
+        "last_check": float(_state.get("last_check") or 0.0),
         "pending": pending,
         "completed": sorted(str(item) for item in (_state.get("completed") or set())),
         "completed_identities": [
@@ -413,6 +419,10 @@ def _load_downloads_state_locked():
                 _state["last_run"] = float(raw.get("last_run") or 0.0)
             except Exception:
                 _state["last_run"] = 0.0
+            try:
+                _state["last_check"] = float(raw.get("last_check") or 0.0)
+            except Exception:
+                _state["last_check"] = 0.0
     except Exception as exc:
         logger.warning("Failed to load downloads state: %s", exc)
         _state["pending"] = {}
@@ -441,6 +451,37 @@ def _get_snapshot_matches(info, snapshot):
         "active_match": _match_completed_item(info, active_items),
         "completed_match": _match_completed_item(info, completed_items),
     }
+
+
+SHARED_FOLDER_REASON = (
+    "download has no folder of its own (it is the client's shared save folder); "
+    "re-add it with a subfolder so AeroFoil can import it safely"
+)
+
+
+def _normalize_fs_path(path):
+    text = str(path or "").strip()
+    if not text:
+        return ""
+    return os.path.normcase(os.path.normpath(os.path.abspath(text)))
+
+
+def _is_shared_download_folder(path, item=None, client_cfg=None):
+    """True when `path` is a folder shared by several downloads, not one download's own.
+
+    Multi-file torrents added without a subfolder report the client's save folder as
+    their content path. Importing from it would sweep up other downloads' files, and
+    cleaning it up would delete every other download in it.
+    """
+    target = _normalize_fs_path(path)
+    if not target:
+        return False
+    shared = {
+        _normalize_fs_path((item or {}).get("save_path")),
+        _normalize_fs_path((client_cfg or {}).get("download_path")),
+    }
+    shared.discard("")
+    return target in shared
 
 
 def _get_unique_candidate_paths(*candidates):
@@ -529,6 +570,15 @@ def _build_pending_delete_context(info, downloads, snapshot):
     active_bucket = _get_snapshot_protocol_bucket(snapshot, protocol, "active_by_protocol")
     completed_bucket = _get_snapshot_protocol_bucket(snapshot, protocol, "completed_by_protocol")
     live_match = matches["active_match"] or matches["completed_match"]
+    client_cfg = (
+        active_bucket.get("client_cfg")
+        or completed_bucket.get("client_cfg")
+        or _get_protocol_client_cfg(downloads, protocol)
+    )
+    candidate_paths = [
+        path for path in _get_unique_candidate_paths((live_match or {}).get("path"), info.get("last_seen_path"))
+        if not _is_shared_download_folder(path, live_match, client_cfg)
+    ]
     return {
         "protocol": protocol,
         "protocol_errors": ((snapshot.get("errors_by_protocol") or {}).get(protocol) or []),
@@ -543,16 +593,9 @@ def _build_pending_delete_context(info, downloads, snapshot):
             or info.get("id")
             or info.get("hash")
         ),
-        "candidate_paths": _get_unique_candidate_paths(
-            (live_match or {}).get("path"),
-            info.get("last_seen_path"),
-        ),
+        "candidate_paths": candidate_paths,
         "client_configured": _is_protocol_client_configured(downloads, protocol),
-        "client_cfg": (
-            active_bucket.get("client_cfg")
-            or completed_bucket.get("client_cfg")
-            or _get_protocol_client_cfg(downloads, protocol)
-        ),
+        "client_cfg": client_cfg,
     }
 
 
@@ -623,6 +666,8 @@ def get_downloads_state():
         return {
             "running": _state["running"],
             "last_run": _state["last_run"],
+            "checking": bool(_state.get("checking")),
+            "last_check": float(_state.get("last_check") or 0.0),
             "pending": pending_items,
             "completed": sorted(_state["completed"]),
             "duplicates": list(_state.get("duplicates") or []),
@@ -696,7 +741,8 @@ def check_completed_downloads(scan_cb=None, post_cb=None, force=False):
     downloads = settings.get("downloads", {})
     if not _get_completed_poll_targets(downloads):
         return False, "No download client is configured."
-    _check_completed(downloads, scan_cb=scan_cb, post_cb=post_cb, force=force)
+    if not _check_completed(downloads, scan_cb=scan_cb, post_cb=post_cb, force=force):
+        return False, "A completed-downloads check is already running."
     return True, "Checked completed downloads."
 
 
@@ -772,20 +818,30 @@ def remove_pending_download(key):
 
 
 def _is_active_download(path):
-    """Return None when downloader activity cannot be verified."""
-    # The client may still be writing into a duplicate's folder (other files of the same torrent).
+    """Whether the client still owns `path`: downloading, seeding, or a shared folder.
+
+    Returns None when downloader activity cannot be verified.
+    """
+    # The client may still be writing into a duplicate's folder (other files of the same
+    # torrent), or seeding from it when completed torrents are kept.
     name = re.split(r"[\\/]", str(path).rstrip("\\/"))[-1]
+    target = _normalize_fs_path(path)
     try:
         snapshot = _get_download_activity_snapshot(load_settings().get("downloads", {}))
     except Exception:
         return None
     if snapshot.get("errors_by_protocol"):
         return None
-    return any(
-        item.get("name") == name
-        for bucket in (snapshot.get("active_by_protocol") or {}).values()
-        for item in bucket.get("items") or []
-    )
+    for bucket_name in ("active_by_protocol", "completed_by_protocol"):
+        for bucket in (snapshot.get(bucket_name) or {}).values():
+            if _is_shared_download_folder(path, client_cfg=bucket.get("client_cfg")):
+                return True
+            for item in bucket.get("items") or []:
+                if _is_shared_download_folder(path, item):
+                    return True
+                if item.get("name") == name or (target and _normalize_fs_path(item.get("path")) == target):
+                    return True
+    return False
 
 
 def remove_duplicate_download(duplicate_id):
@@ -821,7 +877,7 @@ def remove_duplicate_download(duplicate_id):
     if active is None:
         return False, "Could not verify downloader activity: retry when the client is available or dismiss this entry."
     if active:
-        return False, "Still downloading in the client: dismiss this entry or remove the download there first."
+        return False, "Still in the download client (downloading or seeding): dismiss this entry or remove the download there first."
 
     delete_ok, delete_message = _delete_download_payload(target_path)
     if not delete_ok:
@@ -1074,10 +1130,28 @@ def queue_download_url(download_url, expected_name=None, update_only=False, dlc_
                 return False, f"duplicate update: {str(title_id).strip().upper()} v{requested_version} already known (latest v{known_highest})"
     queue_update_only = bool(update_only and resolved_protocol != "usenet")
     queue_dlc_only = bool(dlc_only)
-    ok, message, item_id = queue_download(
+    tracked_title_id = None
+    tracked_version = None
+    if update_only and title_id and expected_version is not None:
+        try:
+            tracked_version = int(expected_version)
+        except (TypeError, ValueError):
+            tracked_version = None
+        tracked_title_id = str(title_id).strip().upper() or None
+    # Unique per request: two queues in the same second must not overwrite each other.
+    key = f"manual:{int(time.time())}:{uuid.uuid4().hex[:8]}"
+    update = {
+        "title_id": tracked_title_id,
+        "title_name": expected_name or tracked_title_id or "Manual download",
+        "version": tracked_version,
+    }
+    ok, message, _item_id = _queue_and_track(
+        key,
+        update,
         resolved_protocol,
         client_cfg,
         download_url,
+        tracked_expected_name=expected_name,
         expected_name=expected_name,
         update_only=queue_update_only,
         dlc_only=queue_dlc_only,
@@ -1085,30 +1159,55 @@ def queue_download_url(download_url, expected_name=None, update_only=False, dlc_
         expected_version=expected_version,
     )
     if ok:
-        tracked_title_id = None
-        tracked_version = None
-        if update_only and title_id and expected_version is not None:
-            try:
-                tracked_version = int(expected_version)
-            except (TypeError, ValueError):
-                tracked_version = None
-            tracked_title_id = str(title_id).strip().upper() or None
-        key = f"manual:{int(time.time())}"
-        update = {
-            "title_id": tracked_title_id,
-            "title_name": expected_name or tracked_title_id or "Manual download",
-            "version": tracked_version,
-        }
-        _track_pending(
-            key,
-            update,
-            item_id,
-            expected_name=expected_name,
-            protocol=resolved_protocol,
-            client_type=client_cfg.get("type"),
-        )
         return True, "Queued download."
     return False, message
+
+
+def _queue_and_track(key, update, protocol, client_cfg, download_url, tracked_expected_name=None, **queue_kwargs):
+    """Submit a download and keep its pending entry consistent with the client.
+
+    The entry is registered before the client sees the download. A queue poll that
+    runs while the client call is still in flight then adopts the new client item
+    into this entry instead of creating an anonymous "restored" one that has lost
+    the title ID and version.
+    """
+    _track_pending(
+        key,
+        update,
+        None,
+        expected_name=tracked_expected_name,
+        protocol=protocol,
+        client_type=client_cfg.get("type"),
+    )
+    try:
+        ok, message, item_id = queue_download(protocol, client_cfg, download_url, **queue_kwargs)
+    except Exception:
+        _drop_pending_entry(key)
+        raise
+    if not ok:
+        _drop_pending_entry(key)
+        return ok, message, item_id
+    _attach_pending_item_id(key, item_id, protocol)
+    return ok, message, item_id
+
+
+def _drop_pending_entry(key):
+    with _state_lock:
+        if _state["pending"].pop(key, None) is not None:
+            _persist_downloads_state_locked()
+
+
+def _attach_pending_item_id(key, item_id, protocol):
+    normalized_id = _normalize_pending_item_id(item_id, protocol=protocol)
+    if not normalized_id:
+        return
+    with _state_lock:
+        info = _state["pending"].get(key)
+        if info is None:
+            return
+        info["id"] = normalized_id
+        info["hash"] = normalized_id
+        _persist_downloads_state_locked()
 
 
 def _search_and_queue(
@@ -1178,24 +1277,19 @@ def _search_and_queue(
         return False, "Missing download URL."
 
     client_cfg = _get_protocol_client_cfg(downloads, protocol)
-    ok, message, item_id = queue_download(
+    ok, message, _item_id = _queue_and_track(
+        key,
+        update,
         protocol,
         client_cfg,
         download_url,
+        tracked_expected_name=result.get("title"),
         expected_name=update.get("search_terms") or result.get("title"),
         update_only=True,
         exclude_russian=True,
         expected_version=update.get("version"),
     )
     if ok:
-        _track_pending(
-            key,
-            update,
-            item_id,
-            expected_name=result.get("title"),
-            protocol=protocol,
-            client_type=client_cfg.get("type"),
-        )
         logger.info(
             "Queued %s update %s v%s: %s",
             protocol,
@@ -1524,6 +1618,11 @@ def _restore_pending_from_active(downloads, snapshot=None):
             identity = _get_pending_identity(item)
             if identity and identity in known_identities:
                 continue
+            if _adopt_into_unidentified_pending_locked(item):
+                if identity:
+                    known_identities.add(identity)
+                restored += 1
+                continue
             key = _build_restored_pending_key(item)
             if key in _state["pending"] or key in _state["completed"]:
                 if identity:
@@ -1536,6 +1635,25 @@ def _restore_pending_from_active(downloads, snapshot=None):
         if restored:
             _persist_downloads_state_locked()
     return restored
+
+
+def _adopt_into_unidentified_pending_locked(item):
+    """Give a client item's ID to the pending entry that queued it but never learnt the ID."""
+    protocol = str(item.get("protocol") or "").strip().lower()
+    item_id = _normalize_pending_item_id(item.get("id") or item.get("hash"), protocol=protocol)
+    if not item_id:
+        return False
+    for info in _state["pending"].values():
+        if not isinstance(info, dict) or info.get("id") or info.get("hash"):
+            continue
+        if str(info.get("protocol") or "").strip().lower() != protocol:
+            continue
+        if _match_completed_item(info, [item]) is not item:
+            continue
+        info["id"] = item_id
+        info["hash"] = item_id
+        return True
+    return False
 
 
 def _reconcile_missing_pending_downloads(downloads, snapshot):
@@ -1612,12 +1730,12 @@ def _match_completed_item(info, completed_items):
     protocol = str((info or {}).get("protocol") or "").strip().lower()
     item_id = _normalize_pending_item_id((info or {}).get("id") or (info or {}).get("hash"), protocol=protocol)
     if item_id:
-        match = next((
+        # A known ID is authoritative: falling back to the name would hand this entry
+        # (and its title ID, version and delete action) to a different download.
+        return next((
             item for item in completed_items
             if _normalize_pending_item_id(item.get("id") or item.get("hash"), protocol=protocol) == item_id
         ), None)
-        if match:
-            return match
     expected = (info.get("expected_name") or "").lower()
     if expected:
         return next((item for item in completed_items if expected in (item.get("name") or "").lower()), None)
@@ -1670,6 +1788,8 @@ def _collect_completed_update_candidates(src_path):
         # completed, and only supported Switch media formats are safe to import.
         if version is None or not is_supported_content_path(path):
             continue
+        if not _may_be_update_file(filename):
+            continue
         try:
             size = os.path.getsize(path)
         except OSError:
@@ -1677,6 +1797,18 @@ def _collect_completed_update_candidates(src_path):
         candidates.append((version, size, path))
     candidates.sort(reverse=True)
     return candidates
+
+
+def _may_be_update_file(filename):
+    """Reject files whose app ID marks them as a base game or DLC.
+
+    Update app IDs end in 800; base games end in 000 and DLC in other values. Names
+    without an app ID (common in scene releases) stay eligible.
+    """
+    app_ids = re.findall(r"\[([0-9A-Fa-f]{16})\]", str(filename or ""))
+    if not app_ids:
+        return True
+    return app_ids[-1].upper().endswith("800")
 
 
 def _select_completed_update_candidate(src_path):
@@ -1849,7 +1981,14 @@ def _load_completed_download_buckets(poll_targets):
     return completed_by_protocol
 
 
-def _process_tracked_completed_item_locked(key, info, bucket, force=False):
+def _process_tracked_completed_item(key, info, bucket, force=False):
+    """Import one tracked completed download.
+
+    `info` is a private copy of the pending entry. File moves, archive extraction,
+    TitleDB lookups and client calls all run without `_state_lock`, so the queue
+    page, deletes and new queue requests stay responsive during long imports.
+    Results are written back under the lock at the end.
+    """
     match = _match_completed_item(info, bucket["items"])
     if not match:
         return []
@@ -1860,6 +1999,17 @@ def _process_tracked_completed_item_locked(key, info, bucket, force=False):
     matched_id = match.get("id") or match.get("hash")
     if matched_id:
         bucket["matched_ids"].add(matched_id)
+    if _is_shared_download_folder(match.get("path"), match, bucket.get("client_cfg")):
+        if _schedule_import_retry(info, SHARED_FOLDER_REASON):
+            logger.warning("Not importing pending key %s from shared folder %s", key, match.get("path"))
+        _set_pending_stuck(info, SHARED_FOLDER_REASON, live_item=match)
+        # Never keep the shared folder as this entry's path: deleting the entry deletes it.
+        info["last_seen_path"] = None
+        with _state_lock:
+            live_info = _state["pending"].get(key)
+            if live_info is not None:
+                live_info.update(info)
+        return []
     move_info = _resolve_completed_update_info(info, match)
     retain_torrent = (
         str(info.get("protocol") or "").strip().lower() == "torrent"
@@ -1875,23 +2025,9 @@ def _process_tracked_completed_item_locked(key, info, bucket, force=False):
     else:
         moved_result, move_reason = _move_completed_with_reason(match, move_info)
     moved_match_paths = _coerce_moved_paths(moved_result)
-    if not moved_match_paths:
-        if _is_duplicate_reason(move_reason):
-            _track_duplicate_locked(info, match, move_reason, key=key)
-            _state["pending"].pop(key, None)
-            _state["completed"].add(key)
-            identity = _get_pending_identity(match) or _get_pending_identity(info)
-            if identity:
-                _get_completed_identities_locked().add(identity)
-            if matched_id and not retain_torrent:
-                ok, message = remove_completed_download(
-                    str(info.get("protocol") or "").strip().lower(),
-                    bucket["client_cfg"],
-                    matched_id,
-                )
-                if not ok:
-                    logger.warning("Failed to remove duplicate completed %s item %s: %s", info.get("protocol"), matched_id, message)
-            return []
+    is_duplicate = not moved_match_paths and _is_duplicate_reason(move_reason)
+
+    if not moved_match_paths and not is_duplicate:
         failure_reason = move_reason or "move failed"
         log = logger.warning if _schedule_import_retry(info, failure_reason) else logger.debug
         log(
@@ -1901,13 +2037,22 @@ def _process_tracked_completed_item_locked(key, info, bucket, force=False):
             failure_reason,
         )
         _set_pending_stuck(info, failure_reason, live_item=match)
+        with _state_lock:
+            live_info = _state["pending"].get(key)
+            if live_info is not None:
+                live_info.update(info)
         return []
 
-    _state["pending"].pop(key, None)
-    _state["completed"].add(key)
-    identity = _get_pending_identity(match) or _get_pending_identity(info)
-    if identity:
-        _get_completed_identities_locked().add(identity)
+    with _state_lock:
+        if is_duplicate:
+            _track_duplicate_locked(info, match, move_reason, key=key)
+        _state["pending"].pop(key, None)
+        _state["completed"].add(key)
+        identity = _get_pending_identity(match) or _get_pending_identity(info)
+        if identity:
+            _get_completed_identities_locked().add(identity)
+        _persist_downloads_state_locked()
+
     if matched_id and not retain_torrent:
         ok, message = remove_completed_download(
             str(info.get("protocol") or "").strip().lower(),
@@ -1915,18 +2060,24 @@ def _process_tracked_completed_item_locked(key, info, bucket, force=False):
             matched_id,
         )
         if not ok:
-            logger.warning("Failed to remove completed %s item %s: %s", info.get("protocol"), matched_id, message)
+            logger.warning(
+                "Failed to remove %scompleted %s item %s: %s",
+                "duplicate " if is_duplicate else "",
+                info.get("protocol"),
+                matched_id,
+                message,
+            )
     return moved_match_paths
 
 
-def _process_untracked_completed_bucket_locked(protocol, bucket):
+def _process_untracked_completed_bucket(protocol, bucket):
     unmatched_count = 0
     moved_paths = []
     for item in bucket["items"]:
         item_id = item.get("id") or item.get("hash")
         if item_id and item_id in bucket["matched_ids"]:
             continue
-        if protocol == "torrent":
+        if protocol == "torrent" or _is_shared_download_folder(item.get("path"), item, bucket.get("client_cfg")):
             unmatched_count += 1
             continue
         moved_item_paths = _coerce_moved_paths(_adopt_untracked_completed_item(item))
@@ -1945,6 +2096,22 @@ def _process_untracked_completed_bucket_locked(protocol, bucket):
 
 
 def _check_completed(downloads, scan_cb=None, post_cb=None, force=False):
+    """Run one completion pass. Returns False when another pass is already running."""
+    if not _check_lock.acquire(blocking=False):
+        return False
+    try:
+        with _state_lock:
+            _state["checking"] = True
+        _check_completed_pass(downloads, scan_cb=scan_cb, post_cb=post_cb, force=force)
+    finally:
+        with _state_lock:
+            _state["checking"] = False
+            _state["last_check"] = time.time()
+        _check_lock.release()
+    return True
+
+
+def _check_completed_pass(downloads, scan_cb=None, post_cb=None, force=False):
     _ensure_downloads_state_loaded()
     # Reconcile here too, not only when the queue page polls: otherwise entries for
     # downloads that vanished from the client linger until someone opens the page.
@@ -1963,29 +2130,34 @@ def _check_completed(downloads, scan_cb=None, post_cb=None, force=False):
     newly_completed = False
     moved_paths = []
     with _state_lock:
-        for key, info in list(_state["pending"].items()):
-            protocol = str(info.get("protocol") or "").strip().lower()
-            bucket = completed_by_protocol.get(protocol)
-            if not bucket:
-                continue
-            moved_match_paths = _process_tracked_completed_item_locked(key, info, bucket, force=force)
-            if not moved_match_paths:
-                continue
-            moved_paths.extend(moved_match_paths)
-            newly_completed = True
-        _persist_downloads_state_locked()
+        tracked = [
+            (key, dict(info))
+            for key, info in _state["pending"].items()
+            if isinstance(info, dict)
+        ]
+    for key, info in tracked:
+        protocol = str(info.get("protocol") or "").strip().lower()
+        bucket = completed_by_protocol.get(protocol)
+        if not bucket:
+            continue
+        moved_match_paths = _process_tracked_completed_item(key, info, bucket, force=force)
+        if not moved_match_paths:
+            continue
+        moved_paths.extend(moved_match_paths)
+        newly_completed = True
+    _persist_downloads_state()
 
-        for protocol, bucket in completed_by_protocol.items():
-            moved_item_paths, unmatched_count = _process_untracked_completed_bucket_locked(protocol, bucket)
-            if moved_item_paths:
-                moved_paths.extend(moved_item_paths)
-                newly_completed = True
-            if unmatched_count:
-                logger.info(
-                    "Ignored %s completed %s download(s) not tracked by AeroFoil pending state.",
-                    unmatched_count,
-                    protocol,
-                )
+    for protocol, bucket in completed_by_protocol.items():
+        moved_item_paths, unmatched_count = _process_untracked_completed_bucket(protocol, bucket)
+        if moved_item_paths:
+            moved_paths.extend(moved_item_paths)
+            newly_completed = True
+        if unmatched_count:
+            logger.info(
+                "Ignored %s completed %s download(s) not tracked by AeroFoil pending state.",
+                unmatched_count,
+                protocol,
+            )
 
     if newly_completed:
         if moved_paths:
@@ -2322,12 +2494,17 @@ def _move_completed_in_titledb_session(item, update_info=None, copy_files=False,
                 shutil.move(update_path, dest_path)
             logger.info("%s update to library: %s", "Copied" if copy_files else "Moved", dest_path)
             _record_local_content_index(title_id=title_id, app_id=update_info.get("app_id"), app_type=APP_TYPE_UPD, version=actual_version)
-            if not copy_files:
-                _cleanup_download_path(src_path, dest_root)
-            return dest_path, None
         except Exception as e:
             logger.warning("Failed to move update %s: %s", update_path, e)
             return None, str(e)
+        # Bundles carry base games and DLC beside the update. Import them too before
+        # the download folder is cleaned up, instead of deleting them with it.
+        extra_paths = _import_remaining_files(src_path, dest_root, update_path, copy_files, hardlink_files)
+        if not copy_files:
+            _cleanup_download_path(src_path, dest_root)
+        if extra_paths:
+            return [dest_path] + extra_paths, None
+        return dest_path, None
 
     if os.path.abspath(os.path.dirname(src_path)) == os.path.abspath(dest_root):
         duplicate_reason = _detect_duplicate_reason_for_path(src_path)
@@ -2349,6 +2526,28 @@ def _move_completed_in_titledb_session(item, update_info=None, copy_files=False,
         for moved_path in _coerce_moved_paths(moved_result):
             _record_imported_file_content(moved_path)
     return moved_result, move_reason
+
+
+def _import_remaining_files(src_path, dest_root, imported_path, copy_files, hardlink_files):
+    excluded = _normalize_fs_path(imported_path)
+    if not any(
+        _normalize_fs_path(path) != excluded
+        for path in _iter_importable_download_files(src_path)
+    ):
+        return []
+    moved_result, move_reason = _move_generic_importable_files(
+        src_path,
+        dest_root,
+        excluded_paths=[imported_path],
+        copy_files=copy_files,
+        hardlink_files=hardlink_files,
+    )
+    moved_paths = _coerce_moved_paths(moved_result)
+    if not moved_paths:
+        logger.warning("Imported the update from %s but not its other files: %s", src_path, move_reason)
+    for moved_path in moved_paths:
+        _record_imported_file_content(moved_path)
+    return moved_paths
 
 
 def _move_completed(item, update_info=None, copy_files=False, hardlink_files=False):

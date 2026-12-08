@@ -7,6 +7,10 @@ from unittest.mock import patch
 
 from app.downloads import archives
 from app.downloads import manager
+try:  # keeps tests out of app/data; resolves under `discover -s tests` and dotted names
+    import download_state_isolation  # noqa: F401
+except ImportError:
+    from tests import download_state_isolation  # noqa: F401
 
 
 REPO_TMP = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".tmp")
@@ -228,13 +232,13 @@ class ImportRetryBackoffTests(unittest.TestCase):
             "matched_ids": set(),
         }
 
-        manager._process_tracked_completed_item_locked("key", info, bucket)
-        manager._process_tracked_completed_item_locked("key", info, bucket)
+        manager._process_tracked_completed_item("key", info, bucket)
+        manager._process_tracked_completed_item("key", info, bucket)
         self.assertEqual(move_mock.call_count, 1)
         self.assertEqual(info["state"], "stuck")
         self.assertEqual(info["import_attempts"], 1)
 
-        manager._process_tracked_completed_item_locked("key", info, bucket, force=True)
+        manager._process_tracked_completed_item("key", info, bucket, force=True)
         self.assertEqual(move_mock.call_count, 2)
         self.assertEqual(info["import_attempts"], 2)
 

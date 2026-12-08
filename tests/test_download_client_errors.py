@@ -78,7 +78,7 @@ class ScheduledReconcileTests(unittest.TestCase):
                 patch("app.downloads.manager._reconcile_missing_pending_downloads") as reconcile_mock, \
                 patch("app.downloads.manager._get_completed_poll_targets", return_value=[]), \
                 patch("app.downloads.manager._state_loaded", True):
-            manager._check_completed({"enabled": True})
+            manager._check_completed_pass({"enabled": True})
 
         snapshot_mock.assert_called_once()
         restore_mock.assert_called_once_with({"enabled": True}, snapshot=snapshot)

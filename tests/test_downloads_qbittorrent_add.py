@@ -78,7 +78,7 @@ class QBittorrentAddTests(unittest.TestCase):
         self.magnet_hash = "3b245504cf5f11bbdbb2e120e036ff83aeb8c145"
         self.magnet_url = f"magnet:?xt=urn:btih:{self.magnet_hash}&dn=test"
 
-    def test_add_rejects_when_qbittorrent_does_not_create_torrent(self):
+    def test_add_keeps_tracking_when_hash_is_not_reported(self):
         fake_session = _FakeSession(add_text="Ok.", info_by_hash={}, managed_items=[])
         with patch.object(torrent_client.requests, "Session", return_value=fake_session), patch.object(
             torrent_client.time, "sleep", lambda _seconds: None
@@ -99,8 +99,10 @@ class QBittorrentAddTests(unittest.TestCase):
                 expected_version=None,
             )
 
-        self.assertFalse(ok)
-        self.assertIn("did not report", message.lower())
+        # qBittorrent accepted the request, so the queue keeps an entry that is matched
+        # by name later; reconciliation drops it if the torrent never appears.
+        self.assertTrue(ok)
+        self.assertIn("accepted", message.lower())
         self.assertIsNone(torrent_hash)
 
     def test_add_succeeds_when_hash_is_resolved_in_qbittorrent(self):
@@ -163,6 +165,35 @@ class QBittorrentAddTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("rejected", message.lower())
         self.assertIsNone(torrent_hash)
+
+    def test_add_uses_reported_torrent_id_when_url_has_no_hash(self):
+        reported = "73df2afe59383c76ef9edb736273058afdf46ec1"
+        fake_session = _FakeSession(
+            add_text='{"added_torrent_ids":["%s"],"failure_count":0,"pending_count":0,"success_count":1}' % reported,
+            info_by_hash={reported: {"hash": reported, "name": "Example Release NSW-GRP", "tags": "aerofoil", "added_on": 123}},
+            managed_items=[],
+        )
+        with patch.object(torrent_client.requests, "Session", return_value=fake_session), patch.object(
+            torrent_client.time, "sleep", lambda _seconds: None
+        ), patch.object(torrent_client, "_compute_torrent_infohash", return_value=None):
+            ok, _message, torrent_hash = torrent_client._add_qbittorrent(
+                url=self.base_url,
+                username="admin",
+                password="admin",
+                download_url="http://indexer.invalid/download?id=1",
+                torrent_content=None,
+                category="aerofoil",
+                download_path="",
+                timeout_seconds=1,
+                expected_name="Unrelated Name",
+                update_only=False,
+                exclude_russian=False,
+                expected_update_number=None,
+                expected_version=None,
+            )
+
+        self.assertTrue(ok)
+        self.assertEqual(torrent_hash, reported)
 
     def test_add_accepts_json_success_response_body(self):
         fake_session = _FakeSession(
