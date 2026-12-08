@@ -11,6 +11,7 @@ from alembic.script import ScriptDirectory
 from flask_login import UserMixin
 from alembic import command
 import os, sys
+import secrets
 import shutil
 import logging
 import datetime
@@ -174,6 +175,10 @@ def _apps_before_insert(mapper, connection, target):
 def _apps_before_update(mapper, connection, target):
     target.app_version_num = _coerce_app_version_num(getattr(target, 'app_version', 0))
 
+def new_session_token():
+    return secrets.token_urlsafe(32)
+
+
 class User(UserMixin, db.Model):
     id = db.Column(db.Integer, primary_key=True)
     user = db.Column(db.String(100), unique=True)
@@ -191,6 +196,12 @@ class User(UserMixin, db.Model):
     last_login_ip = db.Column(db.String)
     last_login_country = db.Column(db.String)
     last_login_country_code = db.Column(db.String)
+    # Part of the Flask-Login session id; rotating it ends all of this
+    # user's existing browser sessions and remember-me cookies.
+    session_token = db.Column(db.String(64), default=lambda: new_session_token())
+
+    def get_id(self):
+        return f"{self.id}:{self.session_token or ''}"
 
     @property
     def is_admin(self):
@@ -675,6 +686,7 @@ def ensure_user_client_schema():
         ('last_login_country', 'TEXT'),
         ('last_login_country_code', 'TEXT'),
         ('max_rating', 'INTEGER'),
+        ('session_token', 'VARCHAR(64)'),
     ]
 
     try:

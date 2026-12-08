@@ -245,9 +245,12 @@ class SetupModeTests(LoginHardeningTestCase):
         env = {'USER_ADMIN_NAME': 'example-admin', 'USER_ADMIN_PASSWORD': PASSWORD}
         with (
             patch.dict(os.environ, env),
+            # The env user does not exist yet, so it is created.
+            patch('app.auth.User') as user_model,
             patch('app.auth.create_or_update_user') as create,
             patch('app.auth.set_security_settings') as set_security,
         ):
+            user_model.query.filter_by.return_value.first.return_value = None
             authmod.init_user_from_environment('USER_ADMIN', admin=True)
         create.assert_called_once()
         set_security.assert_called_once_with({'setup_complete': True})
@@ -256,10 +259,13 @@ class SetupModeTests(LoginHardeningTestCase):
         env = {'USER_GUEST_NAME': 'example-guest', 'USER_GUEST_PASSWORD': PASSWORD}
         with (
             patch.dict(os.environ, env),
+            # The env user does not exist yet, so it is created.
+            patch('app.auth.User') as user_model,
             patch('app.auth.admin_account_created', return_value=True),
             patch('app.auth.create_or_update_user'),
             patch('app.auth.set_security_settings') as set_security,
         ):
+            user_model.query.filter_by.return_value.first.return_value = None
             authmod.init_user_from_environment('USER_GUEST', admin=False)
         set_security.assert_not_called()
 

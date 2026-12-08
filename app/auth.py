@@ -1,4 +1,4 @@
-from flask import Blueprint, render_template, redirect, url_for, request, jsonify, g
+from flask import Blueprint, render_template, redirect, url_for, request, jsonify, g, current_app
 from flask_login import login_user, login_required, logout_user, current_user
 from werkzeug.security import generate_password_hash, check_password_hash
 from functools import wraps
@@ -6,7 +6,9 @@ from app.db import *
 from flask_login import LoginManager
 from app.settings import load_settings, set_security_settings
 from app.utils import lookup_geoip
+from app.web_security import reset_csrf_token
 import hashlib
+import hmac
 
 import logging
 import threading
@@ -775,6 +777,48 @@ def normalize_max_rating(value):
     return rating if rating in ESRB_VALID_AGES else None
 
 
+def load_user_from_session_id(session_id):
+    """Resolve a Flask-Login session id of the form "<pk>:<session_token>".
+
+    Bare primary keys from sessions issued before session tokens existed, and
+    ids whose token no longer matches (password changed, account frozen), are
+    rejected so the browser has to log in again.
+    """
+    user_pk, separator, token = str(session_id or '').partition(':')
+    if not separator or not token or not user_pk.isdigit():
+        return None
+    user = User.query.filter_by(id=int(user_pk)).first()
+    if user is None:
+        return None
+    stored_token = getattr(user, 'session_token', None)
+    if not stored_token or not hmac.compare_digest(str(stored_token), token):
+        return None
+    return user
+
+
+def _end_user_sessions(user):
+    """Invalidate every browser session and remember cookie of ``user``."""
+    user.session_token = new_session_token()
+
+
+def _is_requesting_user(user):
+    try:
+        return int(getattr(user, 'id', 0) or 0) == int(getattr(current_user, 'id', 0) or 0)
+    except (TypeError, ValueError):
+        return False
+
+
+def _renew_own_login(user):
+    """Keep the requesting browser logged in after rotating its own session token."""
+    if not isinstance(user, User):
+        return
+    try:
+        remember_cookie = current_app.config.get('REMEMBER_COOKIE_NAME', 'remember_token')
+        login_user(user, remember=bool(request.cookies.get(remember_cookie)))
+    except Exception as e:
+        logger.warning('Could not renew login after session rotation: %s', e)
+
+
 def create_or_update_user(username, password, admin_access=False, shop_access=False, backup_access=False, cheat_access=True, max_rating=None):
     """
     Create a new user or update an existing user with the given credentials and access rights.
@@ -792,6 +836,7 @@ def create_or_update_user(username, password, admin_access=False, shop_access=Fa
             user.frozen = False
             user.frozen_message = None
         user.password = generate_password_hash(password, method='scrypt')
+        _end_user_sessions(user)
     else:
         logger.info(f'Creating new user {username}')
         new_user = User(user=username, password=generate_password_hash(password, method='scrypt'), admin_access=admin_access, shop_access=shop_access, backup_access=backup_access, cheat_access=cheat_access, max_rating=max_rating)
@@ -824,6 +869,18 @@ def init_user_from_environment(environment_name, admin=False):
             if not existing_admin and not admin_access:
                 logger.error(f'Error creating user {username}, first account created must be admin')
                 return
+
+        # Only create the user here. Re-applying the env password on every
+        # boot would silently undo password changes made in the web UI.
+        reset_env_name = 'AEROFOIL_RESET_ADMIN_PASSWORD' if admin else 'AEROFOIL_RESET_GUEST_PASSWORD'
+        if User.query.filter_by(user=username).first() is not None:
+            if not _to_bool(os.getenv(reset_env_name), default=False):
+                logger.info(
+                    f'User {username} from {environment_name}_NAME already exists; leaving its password and access unchanged. '
+                    f'Set {reset_env_name}=1 to reset it from the environment.'
+                )
+                return
+            logger.warning(f'{reset_env_name} is set: resetting user {username} from the environment.')
 
         create_or_update_user(username, password, admin_access, shop_access, backup_access, cheat_access)
         if admin_access:
@@ -915,6 +972,10 @@ def login():
     # if the above check passes, then we know the user has the right credentials
     logger.info(f'Sucessfull login for user {username}')
     _clear_auth_failures(client_ip)
+    if not getattr(user, 'session_token', None):
+        _end_user_sessions(user)
+        db.session.commit()
+    reset_csrf_token()
     login_user(user, remember=remember)
     _log_login_event('login_success', username=username, ok=True, status_code=200, window_s=0)
 
@@ -1091,6 +1152,8 @@ def freeze_user():
     else:
         user.frozen = bool(frozen)
         user.frozen_message = message if user.frozen else None
+        if user.frozen:
+            _end_user_sessions(user)
         db.session.commit()
         logger.info(f"Updated frozen state for user {user.id} ({user.user}): {user.frozen}")
 
@@ -1181,8 +1244,11 @@ def update_user():
             user.frozen_message = None
         if password:
             user.password = generate_password_hash(password, method='scrypt')
+            _end_user_sessions(user)
         db.session.commit()
         _invalidate_admin_exists_cache()
+        if password and _is_requesting_user(user):
+            _renew_own_login(user)
         logger.info(f'Successfully updated user {user.id} ({username}).')
 
     resp = {
@@ -1225,7 +1291,10 @@ def reset_user_password():
         success = False
     else:
         user.password = generate_password_hash(password, method='scrypt')
+        _end_user_sessions(user)
         db.session.commit()
+        if _is_requesting_user(user):
+            _renew_own_login(user)
         if requester_is_admin and int(getattr(user, 'id', 0) or 0) != int(requester_id or 0):
             logger.info(f'Successfully reset password for user {user.id} ({user.user}).')
         else:
@@ -1299,7 +1368,7 @@ def signup_post():
     return jsonify(resp)
 
 
-@auth_blueprint.route('/logout')
+@auth_blueprint.route('/logout', methods=['POST'])
 @login_required
 def logout():
     try:

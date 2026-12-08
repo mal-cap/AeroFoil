@@ -40,6 +40,7 @@ from app.library import _get_nsz_runner, _ensure_unique_path
 from app import titledb
 from app import metadata_sources
 from app import cheats
+from app.web_security import init_web_security
 from app.title_requests import create_title_request, list_requests
 import requests
 import re
@@ -2379,8 +2380,9 @@ def save_sync_access(f):
 
 @login_manager.user_loader
 def load_user(user_id):
-    # since the user_id is just the primary key of our user table, use it in the query for the user
-    return User.query.filter_by(id=user_id).first()
+    # The session id is "<pk>:<session_token>", so rotating the token ends
+    # every existing session and remember cookie for that user.
+    return load_user_from_session_id(user_id)
 
 def reload_conf():
     global app_settings
@@ -2506,6 +2508,7 @@ def create_app():
         logger.warning('SECRET_KEY not set in environment. Generated random key. Set AEROFOIL_SECRET_KEY for production.')
     app.config['SECRET_KEY'] = secret_key
     app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+    init_web_security(app)
 
     db.init_app(app)
     migrate.init_app(app, db)

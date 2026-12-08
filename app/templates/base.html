@@ -11,6 +11,87 @@
     {%endif%}
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.1/dist/css/bootstrap.min.css" rel="stylesheet"
         integrity="sha384-4bw+/aepP/YC94hEpVNVgiZdgIC5+VKNBQNGCHeKRQN+PtmoHDEXuppvnDJzQIu9" crossorigin="anonymous">
+    <meta name="csrf-token" content="{{ csrf_token() if csrf_token is defined else '' }}">
+    <script>
+        // Attach the session CSRF token to every same-origin state-changing
+        // request: XMLHttpRequest (and so jQuery), fetch, and plain POST forms.
+        (function () {
+            const meta = document.querySelector('meta[name="csrf-token"]');
+            const token = meta ? meta.getAttribute('content') : '';
+            if (!token) {
+                return;
+            }
+            const headerName = 'X-CSRFToken';
+            const safeMethod = /^(GET|HEAD|OPTIONS|TRACE)$/i;
+            window.aerofoilCsrfToken = token;
+
+            function isSameOrigin(url) {
+                try {
+                    return new URL(url, window.location.href).origin === window.location.origin;
+                } catch (e) {
+                    return false;
+                }
+            }
+
+            const xhrProto = window.XMLHttpRequest && window.XMLHttpRequest.prototype;
+            if (xhrProto) {
+                const originalOpen = xhrProto.open;
+                const originalSetRequestHeader = xhrProto.setRequestHeader;
+                const originalSend = xhrProto.send;
+                xhrProto.open = function (method, url) {
+                    this._aerofoilCsrfNeeded = !safeMethod.test(String(method || 'GET')) && isSameOrigin(url);
+                    this._aerofoilCsrfSent = false;
+                    return originalOpen.apply(this, arguments);
+                };
+                xhrProto.setRequestHeader = function (name) {
+                    if (String(name || '').toLowerCase() === headerName.toLowerCase()) {
+                        this._aerofoilCsrfSent = true;
+                    }
+                    return originalSetRequestHeader.apply(this, arguments);
+                };
+                xhrProto.send = function () {
+                    if (this._aerofoilCsrfNeeded && !this._aerofoilCsrfSent) {
+                        originalSetRequestHeader.call(this, headerName, token);
+                        this._aerofoilCsrfSent = true;
+                    }
+                    return originalSend.apply(this, arguments);
+                };
+            }
+
+            if (window.fetch) {
+                const originalFetch = window.fetch;
+                window.fetch = function (input, init) {
+                    const options = init || {};
+                    const isRequest = typeof Request !== 'undefined' && input instanceof Request;
+                    const method = String(options.method || (isRequest ? input.method : 'GET'));
+                    const url = isRequest ? input.url : String(input);
+                    if (!safeMethod.test(method) && isSameOrigin(url)) {
+                        const headers = new Headers(options.headers || (isRequest ? input.headers : undefined));
+                        if (!headers.has(headerName)) {
+                            headers.set(headerName, token);
+                        }
+                        return originalFetch.call(window, input, Object.assign({}, options, { headers: headers }));
+                    }
+                    return originalFetch.call(window, input, init);
+                };
+            }
+
+            document.addEventListener('submit', function (event) {
+                const form = event.target;
+                if (!form || String(form.getAttribute('method') || 'get').toLowerCase() !== 'post') {
+                    return;
+                }
+                if (!isSameOrigin(form.action || window.location.href) || form.querySelector('input[name="csrf_token"]')) {
+                    return;
+                }
+                const field = document.createElement('input');
+                field.type = 'hidden';
+                field.name = 'csrf_token';
+                field.value = token;
+                form.appendChild(field);
+            }, true);
+        })();
+    </script>
     <script src="https://code.jquery.com/jquery-3.6.0.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.1/dist/js/bootstrap.bundle.min.js"
         integrity="sha384-HwwvtgBNo3bZJJLYd8oVXjrBZt8cqVSpeBNS5n7C8IVInixGAoxmnlMuBnhbgrkm"

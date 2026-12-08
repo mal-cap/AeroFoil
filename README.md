@@ -110,11 +110,14 @@ This is useful if you don't want to remember the `docker run` command and want a
 New `AEROFOIL_*` variables are preferred. Legacy `OWNFOIL_*` names are still accepted for backward compatibility.
 
 - `PUID` / `PGID`: control the user ID/group ID inside the container (default `1000:1000`).
-- `USER_ADMIN_NAME` / `USER_ADMIN_PASSWORD`: create or update an admin user at startup (default: unset).
-- `USER_GUEST_NAME` / `USER_GUEST_PASSWORD`: create or update a regular user at startup (default: unset).
+- `USER_ADMIN_NAME` / `USER_ADMIN_PASSWORD`: create an admin user at startup if it does not exist yet (default: unset). An existing user is left unchanged, so password changes made in the web UI survive restarts.
+- `USER_GUEST_NAME` / `USER_GUEST_PASSWORD`: create a regular user at startup if it does not exist yet (default: unset). An existing user is left unchanged.
+- `AEROFOIL_RESET_ADMIN_PASSWORD` / `AEROFOIL_RESET_GUEST_PASSWORD`: set to `1` to reset the existing `USER_ADMIN_*` / `USER_GUEST_*` user's password and access from the environment at startup, for example to recover a lost admin password (default: unset). This also signs that user out everywhere; remove the variable again afterwards, or the password is reset on every restart.
 - `AEROFOIL_DB_FILE`: override SQLite database file path (legacy `OWNFOIL_DB_FILE` also supported).
 - `AEROFOIL_VERSION`: override app version label (legacy `OWNFOIL_VERSION` and `APP_VERSION` also supported).
 - `AEROFOIL_SECRET_KEY`: Flask secret key used for sessions/cookies. Recommended to set a long random value in production (default: auto-generated at startup).
+- `AEROFOIL_SECURE_COOKIES`: when to mark the session and remember-me cookies `Secure` (`auto`, `true` or `false`, default: `auto`). `auto` sets it for requests that arrive over HTTPS, including `X-Forwarded-Proto: https` from a trusted proxy (see `AEROFOIL_TRUST_PROXY_HEADERS`). Use `true` when the app is only reachable through an HTTPS reverse proxy.
+- `AEROFOIL_REMEMBER_COOKIE_DAYS`: lifetime of the "Remember me" login cookie in days (default: `30`, clamped to `1..365`).
 - `AEROFOIL_TRUST_PROXY_HEADERS`: enable trusting `X-Forwarded-For` when the proxy is in the trusted list (`true`/`false`, default: `false`).
 - `AEROFOIL_TRUSTED_PROXIES`: comma-separated proxy IPs/CIDRs (default: empty), for example `172.16.0.0/12,192.168.0.0/16`.
 - `AEROFOIL_AUTH_BLOCKED_COUNTRY_CODES`: comma-separated ISO country codes to block at auth boundary (legacy `OWNFOIL_AUTH_BLOCKED_COUNTRY_CODES` also supported).
