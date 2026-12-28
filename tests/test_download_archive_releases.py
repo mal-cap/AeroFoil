@@ -421,14 +421,15 @@ class ImportRetryBackoffTests(unittest.TestCase):
             "client_cfg": {"remove_completed_torrents_on_finish": False},
             "matched_ids": set(),
         }
+        self.enterContext(patch.object(manager, "_state", {"pending": {"key": info}}))
 
-        manager._process_tracked_completed_item_locked("key", info, bucket)
-        manager._process_tracked_completed_item_locked("key", info, bucket)
+        manager._process_tracked_completed_item("key", info, bucket)
+        manager._process_tracked_completed_item("key", info, bucket)
         self.assertEqual(move_mock.call_count, 1)
         self.assertEqual(info["state"], "stuck")
         self.assertEqual(info["import_attempts"], 1)
 
-        manager._process_tracked_completed_item_locked("key", info, bucket, force=True)
+        manager._process_tracked_completed_item("key", info, bucket, force=True)
         self.assertEqual(move_mock.call_count, 2)
         self.assertEqual(info["import_attempts"], 2)
 

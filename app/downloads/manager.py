@@ -38,6 +38,8 @@ from app.utils import get_supported_content_extension, is_supported_content_path
 logger = logging.getLogger("downloads.manager")
 
 _state_lock = threading.Lock()
+# Held for a whole completion check, so two checks never import the same download.
+_check_lock = threading.Lock()
 _state = {
     "running": False,
     "last_run": 0.0,
@@ -47,6 +49,7 @@ _state = {
     "rejected_releases": {},  # key -> {release id -> time it was rejected or failed}
     "completed_identities": set(),
     "duplicates": [],
+    "importing": None,  # key of the entry being imported; not persisted
 }
 _state_loaded = False
 # A completed search key blocks new searches for the same update this long, unless the
@@ -729,7 +732,8 @@ def check_completed_downloads(scan_cb=None, post_cb=None, force=False):
     downloads = settings.get("downloads", {})
     if not _get_completed_poll_targets(downloads):
         return False, "No download client is configured."
-    _check_completed(downloads, scan_cb=scan_cb, post_cb=post_cb, force=force)
+    if not _check_completed(downloads, scan_cb=scan_cb, post_cb=post_cb, force=force):
+        return False, "Completed downloads are already being checked."
     return True, "Checked completed downloads."
 
 
@@ -788,6 +792,8 @@ def remove_pending_download(key):
     downloads = settings.get("downloads", {})
     _restore_pending_from_active(downloads)
     with _state_lock:
+        if _state.get("importing") == key:
+            return False, "This download is being imported. Try again when the import has finished."
         info = dict((_state.get("pending") or {}).get(key) or {})
     if not info:
         return False, "Queue item not found."
@@ -2088,7 +2094,12 @@ def _load_completed_download_buckets(poll_targets):
     return completed_by_protocol
 
 
-def _process_tracked_completed_item_locked(key, info, bucket, force=False):
+def _process_tracked_completed_item(key, info, bucket, force=False):
+    """Import one tracked download without holding the state lock.
+
+    The entry may be deleted or replaced during the import, so the result is only
+    written to it while `info` is still the entry stored under `key`.
+    """
     match = _match_completed_item(info, bucket["items"])
     if not match:
         return []
@@ -2097,10 +2108,20 @@ def _process_tracked_completed_item_locked(key, info, bucket, force=False):
     matched_id = match.get("id") or match.get("hash")
     if matched_id:
         bucket["matched_ids"].add(matched_id)
-    if not force and _import_retry_pending(info):
-        return []
+    with _state_lock:
+        if _state["pending"].get(key) is not info or (not force and _import_retry_pending(info)):
+            return []
+        _update_pending_live_metadata(info, item=match, status="completed")
+        _state["importing"] = key
+    try:
+        return _import_tracked_completed_item(key, info, match, bucket)
+    finally:
+        with _state_lock:
+            _state["importing"] = None
 
-    _update_pending_live_metadata(info, item=match, status="completed")
+
+def _import_tracked_completed_item(key, info, match, bucket):
+    matched_id = match.get("id") or match.get("hash")
     move_info = _resolve_completed_update_info(info, match)
     retain_torrent = (
         str(info.get("protocol") or "").strip().lower() == "torrent"
@@ -2116,58 +2137,42 @@ def _process_tracked_completed_item_locked(key, info, bucket, force=False):
     else:
         moved_result, move_reason = _move_completed_with_reason(match, move_info)
     moved_match_paths = _coerce_moved_paths(moved_result)
-    if not moved_match_paths:
-        if move_reason in (_IGNORED_DOWNLOAD, _IGNORED_PAYLOAD):
-            if move_reason == _IGNORED_PAYLOAD:
-                _remember_rejected_release_locked(key, info.get("release_id"))
-            # Leave the client payload alone. Suppress re-adoption without blocking
-            # a fresh search if the admin restores this version.
-            _state["pending"].pop(key, None)
-            identity = _get_pending_identity(match) or _get_pending_identity(info)
-            if identity:
-                _get_completed_identities_locked().add(identity)
-            logger.info("Skipped ignored automatic download %s", key)
+    is_ignored = not moved_match_paths and move_reason in (_IGNORED_DOWNLOAD, _IGNORED_PAYLOAD)
+    is_duplicate = not moved_match_paths and _is_duplicate_reason(move_reason)
+    with _state_lock:
+        is_current = _state["pending"].get(key) is info
+        if not moved_match_paths and not is_ignored and not is_duplicate:
+            if is_current:
+                failure_reason = move_reason or "move failed"
+                log = logger.warning if _schedule_import_retry(info, failure_reason) else logger.debug
+                log(
+                    "Matched completed download for pending key %s, but import failed (attempt %s). Will retry: %s",
+                    key,
+                    info.get("import_attempts"),
+                    failure_reason,
+                )
+                _set_pending_stuck(info, failure_reason, live_item=match)
             return []
-        if _is_duplicate_reason(move_reason):
-            _track_duplicate_locked(info, match, move_reason, key=key)
-            _state["pending"].pop(key, None)
-            _state["completed"].add(key)
-            _state.setdefault("completed_at", {})[key] = time.time()
+
+        if is_current:
+            _state["pending"].pop(key)
+        identity = _get_pending_identity(match) or _get_pending_identity(info)
+        if identity:
+            _get_completed_identities_locked().add(identity)
+        if move_reason != _IGNORED_DOWNLOAD:
             # If this release did not deliver the requested version, a later retry
             # must not pick it again; if it did, the update is never searched again.
             _remember_rejected_release_locked(key, info.get("release_id"))
-            identity = _get_pending_identity(match) or _get_pending_identity(info)
-            if identity:
-                _get_completed_identities_locked().add(identity)
-            if matched_id and not retain_torrent:
-                ok, message = remove_completed_download(
-                    str(info.get("protocol") or "").strip().lower(),
-                    bucket["client_cfg"],
-                    matched_id,
-                )
-                if not ok:
-                    logger.warning("Failed to remove duplicate completed %s item %s: %s", info.get("protocol"), matched_id, message)
+        if is_ignored:
+            # Leave the client payload alone. Suppress re-adoption without blocking
+            # a fresh search if the admin restores this version.
+            logger.info("Skipped ignored automatic download %s", key)
             return []
-        failure_reason = move_reason or "move failed"
-        log = logger.warning if _schedule_import_retry(info, failure_reason) else logger.debug
-        log(
-            "Matched completed download for pending key %s, but import failed (attempt %s). Will retry: %s",
-            key,
-            info.get("import_attempts"),
-            failure_reason,
-        )
-        _set_pending_stuck(info, failure_reason, live_item=match)
-        return []
+        _state["completed"].add(key)
+        _state.setdefault("completed_at", {})[key] = time.time()
+        if is_duplicate:
+            _track_duplicate_locked(info, match, move_reason, key=key)
 
-    _state["pending"].pop(key, None)
-    _state["completed"].add(key)
-    _state.setdefault("completed_at", {})[key] = time.time()
-    # If this release did not deliver the requested version, a later retry
-    # must not pick it again; if it did, the update is never searched again.
-    _remember_rejected_release_locked(key, info.get("release_id"))
-    identity = _get_pending_identity(match) or _get_pending_identity(info)
-    if identity:
-        _get_completed_identities_locked().add(identity)
     if matched_id and not retain_torrent:
         ok, message = remove_completed_download(
             str(info.get("protocol") or "").strip().lower(),
@@ -2179,7 +2184,7 @@ def _process_tracked_completed_item_locked(key, info, bucket, force=False):
     return moved_match_paths
 
 
-def _process_untracked_completed_bucket_locked(protocol, bucket, force=False):
+def _process_untracked_completed_bucket(protocol, bucket, force=False):
     unmatched_count = 0
     moved_paths = []
     # Untracked items have no pending entry to hold their backoff. Keep it in memory,
@@ -2191,12 +2196,15 @@ def _process_untracked_completed_bucket_locked(protocol, bucket, force=False):
         item_id = item.get("id") or item.get("hash")
         if item_id and item_id in bucket["matched_ids"]:
             continue
-        if item_id and _get_pending_identity(item) in _get_completed_identities_locked():
-            continue
+        identity = _get_pending_identity(item)
+        with _state_lock:
+            # A queue poll may have started tracking this item since the check began.
+            tracked = {_get_pending_identity(info) for info in _state["pending"].values()}
+            if item_id and (identity in tracked or identity in _get_completed_identities_locked()):
+                continue
         if protocol == "torrent":
             unmatched_count += 1
             continue
-        identity = _get_pending_identity(item)
         retry_info = previous_retries.get(identity) or {}
         if not force and _import_retry_pending(retry_info):
             retries[identity] = retry_info
@@ -2221,6 +2229,26 @@ def _process_untracked_completed_bucket_locked(protocol, bucket, force=False):
 
 
 def _check_completed(downloads, scan_cb=None, post_cb=None, force=False):
+    """Import completed downloads. Returns False when another check is already running."""
+    if not _check_lock.acquire(blocking=False):
+        return False
+    try:
+        moved_paths = _import_completed_downloads(downloads, force=force)
+    finally:
+        _check_lock.release()
+
+    if moved_paths:
+        enqueue_organize_paths(moved_paths)
+        enqueue_cleanup_roots([path for path in moved_paths if os.path.isdir(path)])
+        if scan_cb:
+            logger.info("New downloads completed. Scanning library.")
+            scan_cb()
+            if post_cb:
+                post_cb()
+    return True
+
+
+def _import_completed_downloads(downloads, force=False):
     _ensure_downloads_state_loaded()
     # Reconcile here too, not only when the queue page polls: otherwise entries for
     # downloads that vanished from the client linger until someone opens the page.
@@ -2229,49 +2257,33 @@ def _check_completed(downloads, scan_cb=None, post_cb=None, force=False):
     _reconcile_missing_pending_downloads(downloads, snapshot)
     poll_targets = _get_completed_poll_targets(downloads)
     if not poll_targets:
-        return
+        return []
 
     completed_by_protocol = _load_completed_download_buckets(poll_targets)
     if not any(bucket["items"] for bucket in completed_by_protocol.values()):
         logger.info("No completed downloads detected for configured clients.")
-        return
+        return []
 
-    newly_completed = False
     moved_paths = []
     with _state_lock:
-        for key, info in list(_state["pending"].items()):
-            protocol = str(info.get("protocol") or "").strip().lower()
-            bucket = completed_by_protocol.get(protocol)
-            if not bucket:
-                continue
-            moved_match_paths = _process_tracked_completed_item_locked(key, info, bucket, force=force)
-            if not moved_match_paths:
-                continue
-            moved_paths.extend(moved_match_paths)
-            newly_completed = True
-        _persist_downloads_state_locked()
+        tracked = list(_state["pending"].items())
+    for key, info in tracked:
+        protocol = str(info.get("protocol") or "").strip().lower()
+        bucket = completed_by_protocol.get(protocol)
+        if bucket:
+            moved_paths.extend(_process_tracked_completed_item(key, info, bucket, force=force))
+    _persist_downloads_state()
 
-        for protocol, bucket in completed_by_protocol.items():
-            moved_item_paths, unmatched_count = _process_untracked_completed_bucket_locked(protocol, bucket, force=force)
-            if moved_item_paths:
-                moved_paths.extend(moved_item_paths)
-                newly_completed = True
-            if unmatched_count:
-                logger.info(
-                    "Ignored %s completed %s download(s) not tracked by AeroFoil pending state.",
-                    unmatched_count,
-                    protocol,
-                )
-
-    if newly_completed:
-        if moved_paths:
-            enqueue_organize_paths(moved_paths)
-            enqueue_cleanup_roots([path for path in moved_paths if os.path.isdir(path)])
-        if scan_cb:
-            logger.info("New downloads completed. Scanning library.")
-            scan_cb()
-            if post_cb:
-                post_cb()
+    for protocol, bucket in completed_by_protocol.items():
+        moved_item_paths, unmatched_count = _process_untracked_completed_bucket(protocol, bucket, force=force)
+        moved_paths.extend(moved_item_paths)
+        if unmatched_count:
+            logger.info(
+                "Ignored %s completed %s download(s) not tracked by AeroFoil pending state.",
+                unmatched_count,
+                protocol,
+            )
+    return moved_paths
 
 
 def _extract_update_version_from_name(name):

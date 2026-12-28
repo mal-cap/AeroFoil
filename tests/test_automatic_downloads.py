@@ -130,12 +130,12 @@ class AutomaticDownloadTests(unittest.TestCase):
         self.add_app(self.UPDATE, "UPDATE", 131072, ignored=True)
         bucket = {"items": [item], "matched_ids": set(), "client_cfg": {}}
         info = manager._state["pending"][key]
-        self.assertEqual(manager._process_tracked_completed_item_locked(key, info, bucket), [])
+        self.assertEqual(manager._process_tracked_completed_item(key, info, bucket), [])
         self.assertNotIn(key, manager._state["pending"])
         self.assertNotIn(key, manager._state["completed"])
         bucket["matched_ids"].clear()
         with patch.object(manager, "_adopt_untracked_completed_item") as adopt:
-            manager._process_untracked_completed_bucket_locked("usenet", bucket)
+            manager._process_untracked_completed_bucket("usenet", bucket)
             adopt.assert_not_called()
         self.assertTrue(Path(item["path"]).exists())
         self.assertFalse(list(target.iterdir()))
@@ -152,7 +152,7 @@ class AutomaticDownloadTests(unittest.TestCase):
                                client_type="qbittorrent", release_id="example-release")
         bucket = {"items": [item], "matched_ids": set(), "client_cfg": {}}
         info = manager._state["pending"][key]
-        self.assertEqual(manager._process_tracked_completed_item_locked(key, info, bucket), [])
+        self.assertEqual(manager._process_tracked_completed_item(key, info, bucket), [])
         self.assertEqual(manager._excluded_releases_for_search(key), {"example-release"})
         self.assertNotIn(key, manager._state["completed"])
         self.assertFalse(list(target.iterdir()))

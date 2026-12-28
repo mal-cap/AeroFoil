@@ -183,9 +183,7 @@ class RejectedReleaseTests(unittest.TestCase):
         }
         with patch("app.downloads.manager._move_completed_with_reason", return_value=("X:\\fixture-root\\lib\\a.nsp", None)), \
                 patch("app.downloads.manager._resolve_completed_update_info", side_effect=lambda value, _item: value):
-            # The completion step is named differently once imports run outside the state lock.
-            process = getattr(manager, "_process_tracked_completed_item", None) or manager._process_tracked_completed_item_locked
-            process(KEY, dict(info), bucket)
+            manager._process_tracked_completed_item(KEY, info, bucket)
         self.assertIn(KEY, self.state["completed"])
         self.assertIn("guid-a", self.state["rejected_releases"][KEY])
 
