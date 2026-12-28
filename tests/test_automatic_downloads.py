@@ -109,6 +109,18 @@ class AutomaticDownloadTests(unittest.TestCase):
         self.assertEqual(Path(moved).name, "Example Extra.nsp")
         self.assertEqual(len(list(target.rglob("*.nsp"))), 1)
 
+    def test_files_beside_the_update_are_imported_except_ignored_ones(self):
+        item, target = self.make_bundle(
+            f"Example [{self.UPDATE}][v131072].nsp", f"Example [{self.DLC}][v0].nsp",
+            "Example [v196608].nsp", "Example Extra.nsp",
+        )
+        update, = manager._get_missing_updates()
+        moved, reason = manager._move_completed_with_reason(item, update, copy_files=True)
+        self.assertIsNone(reason)
+        self.assertEqual(Path(moved[0]).parent.name, "v131072")
+        self.assertEqual([Path(path).name for path in moved[1:]], ["Example Extra.nsp"])
+        self.assertEqual(len(list(target.rglob("*.nsp"))), 2)
+
     def test_ignore_after_queue_keeps_payload_and_prevents_re_adoption(self):
         item, target = self.make_bundle("Example [v131072].nsp")
         item.update(protocol="usenet", client_type="sabnzbd", id="example")

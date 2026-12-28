@@ -10,7 +10,12 @@ from urllib.parse import urlencode, urlparse
 
 import requests
 
-from app.downloads.constants import DOWNLOADS_USER_AGENT, UNSUPPORTED_CLIENT_TYPE_MESSAGE, DownloadClientError
+from app.downloads.constants import (
+    DOWNLOADS_USER_AGENT,
+    SHARED_FOLDER_ERROR,
+    UNSUPPORTED_CLIENT_TYPE_MESSAGE,
+    DownloadClientError,
+)
 from app.downloads.update_selection import (
     TORRENT_DLC_SELECTION_ERROR,
     TORRENT_UPDATE_SELECTION_ERROR,
@@ -2511,11 +2516,17 @@ def _list_completed_qbittorrent(url, username, password, category, download_path
             if download_path and not _is_path_within(content_path or save_path, download_path):
                 continue
             if torrent_hash:
-                completed.append({
+                completed_item = {
                     "hash": torrent_hash,
                     "path": content_path,
                     "name": name
-                })
+                }
+                if content_path and save_path and os.path.normpath(content_path) == os.path.normpath(save_path):
+                    # A multi-file torrent added without a subfolder reports the save folder,
+                    # which other downloads share. Importing or deleting it would take them too.
+                    completed_item["path"] = None
+                    completed_item["path_error"] = SHARED_FOLDER_ERROR
+                completed.append(completed_item)
     return completed
 
 

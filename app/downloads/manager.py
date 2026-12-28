@@ -28,6 +28,7 @@ from app.downloads.client import (
     remove_completed_download,
 )
 from app.downloads.search import has_search_provider, search_client
+from app.downloads.torrent_client import _is_path_within
 from app.downloads.prowlarr import ProwlarrClient, filter_results, pick_best_result
 from app.downloads.update_selection import NZB_UPDATE_SELECTION_ERROR, TORRENT_UPDATE_SELECTION_ERROR
 from app.downloads.versioning import extract_internal_update_version
@@ -311,6 +312,8 @@ def _update_pending_live_metadata(info, item=None, status=None):
         item_path = str(item.get("path") or "").strip()
         if item_path:
             info["last_seen_path"] = item_path
+        elif item.get("path_error"):
+            info["last_seen_path"] = None
     elif status:
         info["last_seen_status"] = str(status)
 
@@ -573,7 +576,7 @@ def _build_pending_delete_context(info, downloads, snapshot):
             or info.get("id")
             or info.get("hash")
         ),
-        "candidate_paths": _get_unique_candidate_paths(
+        "candidate_paths": [] if (live_match or {}).get("path_error") else _get_unique_candidate_paths(
             (live_match or {}).get("path"),
             info.get("last_seen_path"),
         ),
@@ -803,7 +806,8 @@ def remove_pending_download(key):
 
 def _is_active_download(path):
     """Return None when downloader activity cannot be verified."""
-    # The client may still be writing into a duplicate's folder (other files of the same torrent).
+    # The client may still be writing into a duplicate's folder (other files of the same torrent),
+    # or seeding from it when completed torrents are kept.
     name = re.split(r"[\\/]", str(path).rstrip("\\/"))[-1]
     try:
         snapshot = _get_download_activity_snapshot(load_settings().get("downloads", {}))
@@ -812,8 +816,9 @@ def _is_active_download(path):
     if snapshot.get("errors_by_protocol"):
         return None
     return any(
-        item.get("name") == name
-        for bucket in (snapshot.get("active_by_protocol") or {}).values()
+        item.get("name") == name or _is_path_within(item.get("path"), path)
+        for buckets in (snapshot.get("active_by_protocol"), snapshot.get("completed_by_protocol"))
+        for bucket in (buckets or {}).values()
         for item in bucket.get("items") or []
     )
 
@@ -851,7 +856,7 @@ def remove_duplicate_download(duplicate_id):
     if active is None:
         return False, "Could not verify downloader activity: retry when the client is available or dismiss this entry."
     if active:
-        return False, "Still downloading in the client: dismiss this entry or remove the download there first."
+        return False, "Still downloading or seeding in the client: dismiss this entry or remove the download there first."
 
     delete_ok, delete_message = _delete_download_payload(target_path)
     if not delete_ok:
@@ -1900,6 +1905,10 @@ def _collect_completed_update_candidates(src_path, excluded_paths=()):
         # importer preserve it for the library's dedicated NUP organizer.
         if version is None or get_supported_content_extension(path) in (None, "nup"):
             continue
+        # Update app IDs end in 800. A name without any app ID stays eligible.
+        app_ids = _release_app_ids(filename)
+        if app_ids and not any(app_id.endswith("800") for app_id in app_ids):
+            continue
         try:
             size = os.path.getsize(path)
         except OSError:
@@ -2392,10 +2401,16 @@ def _hardlink_or_copy_file(source_path, dest_path):
 def _import_download_file(source, destination, copy_files, hardlink_files):
     if not copy_files:
         shutil.move(source, destination)
-    elif hardlink_files:
-        _hardlink_or_copy_file(source, destination)
     else:
-        shutil.copy2(source, destination)
+        try:
+            if hardlink_files:
+                _hardlink_or_copy_file(source, destination)
+            else:
+                shutil.copy2(source, destination)
+        except Exception:
+            # Do not leave a partial copy in the library.
+            Path(destination).unlink(missing_ok=True)
+            raise
     return _normalize_imported_wrapped_files(destination)
 
 
@@ -2496,6 +2511,27 @@ def _ignored_automatic_paths(paths, ignored_versions, ignored_dlc):
     return excluded
 
 
+def _is_redundant_beside_update(path, title_id, update_version):
+    """True when a file bundled with an update holds only owned content or superseded updates."""
+    if get_supported_content_extension(path) == "nup":
+        return False
+    contents = _identify_download_contents(path)
+    for content in contents:
+        content_title_id = str(content.get("title_id") or "").upper()
+        app_id = str(content.get("app_id") or "").upper()
+        version = int(content.get("version") or 0)
+        if content.get("type") == APP_TYPE_UPD and content_title_id == str(title_id).upper() and version <= update_version:
+            continue
+        if not any(
+            app.get("owned") and not app.get("nup_only")
+            and str(app.get("app_id") or "").upper() == app_id
+            and int(app.get("app_version") or 0) >= version
+            for app in get_all_title_apps(content_title_id)
+        ):
+            return False
+    return bool(contents)
+
+
 def _archive_staging_dir(src_path, library_paths):
     # Stage next to the download (not inside it, so the torrent's file set stays intact).
     # Never stage inside a library: the watcher would pick the files up, and the importer
@@ -2548,8 +2584,9 @@ def _move_completed_in_titledb_session(item, update_info=None, copy_files=False,
     dest_root = library_paths[0]
     src_path = item.get("path")
     if not src_path or not os.path.exists(src_path):
-        logger.warning("Completed download path not found: %s", src_path)
-        return None, "download path not found"
+        reason = item.get("path_error") or "download path not found"
+        logger.warning("Cannot import completed download %s: %s", src_path or item.get("name"), reason)
+        return None, reason
 
     if extract_archives_first and not _iter_importable_download_files(src_path):
         archive_paths = find_archive_entrypoints(src_path)
@@ -2624,22 +2661,27 @@ def _move_completed_in_titledb_session(item, update_info=None, copy_files=False,
         )
         dest_path = os.path.join(dest_dir, dest_filename)
         dest_path = _ensure_unique_path(dest_path)
+        siblings = []
         try:
             os.makedirs(dest_dir, exist_ok=True)
-            # Import sibling packs before the update so a failed pack transfer
-            # leaves the update available for retry and never triggers cleanup.
-            packs = []
+            # Import the files beside the update first, so a failed transfer leaves
+            # the update available for retry and never triggers cleanup.
             for path in _iter_importable_download_files(src_path):
-                if path not in excluded and get_supported_content_extension(path) == "nup":
-                    target = _build_generic_import_destination(dest_root, path)
-                    packs.append(_import_download_file(path, target, copy_files, hardlink_files))
+                if path == update_path or path in excluded or _is_redundant_beside_update(path, title_id, actual_version):
+                    continue
+                target = _build_generic_import_destination(dest_root, path)
+                siblings.append(_import_download_file(path, target, copy_files, hardlink_files))
             _import_download_file(update_path, dest_path, copy_files, hardlink_files)
             logger.info("%s update to library: %s", "Copied" if copy_files else "Moved", dest_path)
             _record_local_content_index(title_id=title_id, app_id=update_info.get("app_id"), app_type=APP_TYPE_UPD, version=actual_version)
             if not copy_files:
                 _cleanup_download_path(src_path, dest_root)
-            return ([dest_path, *packs] if packs else dest_path), None
+            return ([dest_path, *siblings] if siblings else dest_path), None
         except Exception as e:
+            if copy_files:
+                # The retry copies these again from the untouched download.
+                for path in siblings:
+                    Path(path).unlink(missing_ok=True)
             logger.warning("Failed to move update %s: %s", update_path, e)
             return None, str(e)
 
