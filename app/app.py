@@ -2556,6 +2556,7 @@ def create_app():
     # Not every browser defaults to Lax, and without it other sites can act with the login.
     app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
     app.config['REMEMBER_COOKIE_SAMESITE'] = 'Lax'
+    app.config['REMEMBER_COOKIE_DURATION'] = timedelta(days=30)
 
     db.init_app(app)
     migrate.init_app(app, db)

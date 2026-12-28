@@ -1,8 +1,10 @@
 import os
+import time
 import unittest
 from unittest.mock import patch
 
 from flask import Flask, jsonify
+from werkzeug.http import parse_date
 from werkzeug.security import generate_password_hash
 
 
@@ -19,6 +21,10 @@ except ModuleNotFoundError as exc:
 PASSWORD = 'example-password'
 
 
+def parse_cookie_date(cookie):
+    return parse_date(cookie.split('Expires=')[1].split(';')[0])
+
+
 class BrowserRequestTests(unittest.TestCase):
     def setUp(self):
         if _IMPORT_ERROR is not None:
@@ -29,7 +35,7 @@ class BrowserRequestTests(unittest.TestCase):
         self.enterContext(patch('app.auth._log_login_event'))
         self.client = flask_app.test_client()
 
-    def test_login_cookies_are_not_sent_by_other_sites(self):
+    def test_login_cookies_are_limited_to_this_site_and_a_month(self):
         user = User(id=7, user='example-user', password=generate_password_hash(PASSWORD, method='scrypt'))
         with patch('app.auth.User') as model:
             model.query.filter_by.return_value.first.return_value = user
@@ -38,6 +44,8 @@ class BrowserRequestTests(unittest.TestCase):
         self.assertEqual({cookie.split('=')[0] for cookie in cookies}, {'session', 'remember_token'})
         for cookie in cookies:
             self.assertIn('SameSite=Lax', cookie)
+        expires = next(parse_cookie_date(c) for c in cookies if c.startswith('remember_token='))
+        self.assertAlmostEqual(expires.timestamp(), time.time() + 30 * 86400, delta=60)
 
     def test_changes_requested_by_other_sites_are_blocked(self):
         # The probe route rejects POST by itself, so 405 means the request got through.
