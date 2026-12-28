@@ -1718,6 +1718,10 @@ def _restore_pending_from_active(downloads, snapshot=None):
             identity = _get_pending_identity(item)
             if identity and identity in known_identities:
                 continue
+            if _assign_id_to_unidentified_pending_locked(item):
+                known_identities.add(identity)
+                restored += 1
+                continue
             key = _build_restored_pending_key(item)
             if key in _state["pending"] or key in _state["completed"]:
                 if identity:
@@ -1730,6 +1734,21 @@ def _restore_pending_from_active(downloads, snapshot=None):
         if restored:
             _persist_downloads_state_locked()
     return restored
+
+
+def _assign_id_to_unidentified_pending_locked(item):
+    """Give a client item's ID to the entry that queued it without learning the ID."""
+    protocol = str(item.get("protocol") or "").strip().lower()
+    item_id = _normalize_pending_item_id(item.get("id") or item.get("hash"), protocol=protocol)
+    if not item_id:
+        return False
+    for info in _state["pending"].values():
+        if info.get("id") or info.get("hash") or str(info.get("protocol") or "").strip().lower() != protocol:
+            continue
+        if _match_completed_item(info, [item]):
+            info["id"] = info["hash"] = item_id
+            return True
+    return False
 
 
 def _reconcile_missing_pending_downloads(downloads, snapshot):
@@ -1782,6 +1801,11 @@ def _track_pending(key, update, item_id, expected_name=None, protocol=None, clie
     _ensure_downloads_state_loaded()
     normalized_id = _normalize_pending_item_id(item_id, protocol=protocol)
     with _state_lock:
+        if normalized_id:
+            # A queue poll that ran while the client was still accepting the download
+            # restored it as an untitled entry. This entry replaces that one.
+            restored_item = {"protocol": protocol, "client_type": client_type, "id": normalized_id}
+            _state["pending"].pop(_build_restored_pending_key(restored_item), None)
         _state["pending"][key] = {
             "title_id": update["title_id"],
             "app_id": update.get("app_id"),
@@ -1814,6 +1838,12 @@ def _match_completed_item(info, completed_items):
         ), None)
         if match:
             return match
+        # Some clients change the ID (Aria2 gives a magnet's payload a new one), so the
+        # same name still matches. A partial match would pick up a different release.
+        expected = _normalize_match_text(info.get("expected_name"))
+        if not expected:
+            return None
+        return next((item for item in completed_items if _normalize_match_text(item.get("name")) == expected), None)
     expected = (info.get("expected_name") or "").lower()
     if expected:
         return next((item for item in completed_items if expected in (item.get("name") or "").lower()), None)

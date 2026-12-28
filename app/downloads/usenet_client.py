@@ -883,7 +883,6 @@ def add_downloadstation_nzb(url, username, password, download_url, category=None
     ok, error, sid = _downloadstation_auth(url, username, password, timeout_seconds=timeout_seconds)
     if not ok:
         return False, error, None
-    task_id = f"ds-{int(time.time() * 1000)}"
     ok, error, _data = _downloadstation_task(
         url,
         sid,
@@ -893,7 +892,7 @@ def add_downloadstation_nzb(url, username, password, download_url, category=None
     )
     if not ok:
         return False, error, None
-    return True, "Download Station accepted NZB.", task_id
+    return True, "Download Station accepted NZB.", None
 
 
 def list_downloadstation(url, username, password, category=None, timeout_seconds=15):

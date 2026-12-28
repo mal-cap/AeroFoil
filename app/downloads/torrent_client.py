@@ -1396,7 +1396,7 @@ def _add_downloadstation_torrent(url, username, password, download_url, timeout_
     ok, error, _ = _downloadstation_task(url, sid, "create", timeout_seconds=timeout_seconds, extra={"uri": download_url})
     if not ok:
         return False, error, None
-    return True, "Download Station accepted torrent.", f"ds-{int(time.time()*1000)}"
+    return True, "Download Station accepted torrent.", None
 
 
 def _list_downloadstation_torrent(url, username, password, category, download_path, timeout_seconds, include_completed):
