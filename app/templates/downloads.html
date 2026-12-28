@@ -186,7 +186,7 @@
             const warnings = state['warnings'] || [];
             const running = state['running'] ? 'running' : 'idle';
             const lastRun = state['last_run'] ? new Date(state['last_run'] * 1000).toLocaleString() : 'never';
-            $('#downloadsQueueStatus').text(`Queue state: ${formatStatusLabel(running)}. Last check: ${lastRun}. Pending: ${pending.length}.`);
+            $('#downloadsQueueStatus').text(`Queue state: ${formatStatusLabel(running)}. Last automatic search: ${lastRun}. Pending: ${pending.length}.`);
             if (Array.isArray(warnings) && warnings.length) {
                 capabilityNotice.removeClass('d-none').text(warnings.join(' '));
             } else {
@@ -195,7 +195,6 @@
             body.empty();
             if (!pending.length) {
                 body.html(`<tr><td colspan="${queueColumnCount}" class="text-muted">No pending downloads.</td></tr>`);
-                return;
             }
             pending.forEach(item => {
                 const row = $('<tr></tr>');
@@ -225,6 +224,8 @@
             });
             renderDuplicates(duplicates);
             hasLoadedQueueState = true;
+        }).fail(function () {
+            $('#downloadsQueueStatus').text('Failed to load queue state.');
         });
     }
 
@@ -461,6 +462,9 @@
                 }
                 loadQueueState();
                 loadActiveDownloads();
+            },
+            error: function () {
+                showDownloadsAlert('Check failed.', 'danger');
             },
             complete: function () {
                 $('#checkDownloadsBtn').prop('disabled', false);
