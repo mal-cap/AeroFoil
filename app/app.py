@@ -2553,6 +2553,9 @@ def create_app():
         logger.warning('SECRET_KEY not set in environment. Generated random key. Set AEROFOIL_SECRET_KEY for production.')
     app.config['SECRET_KEY'] = secret_key
     app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+    # Not every browser defaults to Lax, and without it other sites can act with the login.
+    app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+    app.config['REMEMBER_COOKIE_SAMESITE'] = 'Lax'
 
     db.init_app(app)
     migrate.init_app(app, db)
@@ -2703,6 +2706,15 @@ def _block_permanent_blacklist_requests():
     except Exception:
         return None
     return None
+
+
+@app.before_request
+def _block_cross_site_changes():
+    # Browsers set this header on HTTPS and localhost; shop clients never send it.
+    # SameSite cookies alone would still trust sibling subdomains.
+    if (request.method not in ('GET', 'HEAD', 'OPTIONS')
+            and request.headers.get('Sec-Fetch-Site', 'same-origin') not in ('same-origin', 'none')):
+        return jsonify({'success': False, 'error': 'Cross-site request blocked.'}), 403
 
 
 @app.before_request
