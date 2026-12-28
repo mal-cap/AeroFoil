@@ -726,6 +726,12 @@ def normalize_max_rating(value):
     return rating if rating in ESRB_VALID_AGES else None
 
 
+def _keep_own_session(user):
+    """Changing a password ends all sessions of that user. Keep the browser that did it signed in."""
+    if user.id == current_user.id:
+        login_user(user, remember='remember_token' in request.cookies)
+
+
 def create_or_update_user(username, password, admin_access=False, shop_access=False, backup_access=False, cheat_access=True, max_rating=None):
     """
     Create a new user or update an existing user with the given credentials and access rights.
@@ -742,7 +748,9 @@ def create_or_update_user(username, password, admin_access=False, shop_access=Fa
         if getattr(user, 'frozen', False) and admin_access:
             user.frozen = False
             user.frozen_message = None
-        user.password = generate_password_hash(password, method='scrypt')
+        # A new salt would sign the user out, and this runs on every start for USER_ADMIN_* and USER_GUEST_*.
+        if not check_password_hash(user.password, password):
+            user.password = generate_password_hash(password, method='scrypt')
     else:
         logger.info(f'Creating new user {username}')
         new_user = User(user=username, password=generate_password_hash(password, method='scrypt'), admin_access=admin_access, shop_access=shop_access, backup_access=backup_access, cheat_access=cheat_access, max_rating=max_rating)
@@ -1127,6 +1135,8 @@ def update_user():
         if password:
             user.password = generate_password_hash(password, method='scrypt')
         db.session.commit()
+        if password:
+            _keep_own_session(user)
         _invalidate_admin_exists_cache()
         logger.info(f'Successfully updated user {user.id} ({username}).')
 
@@ -1171,6 +1181,7 @@ def reset_user_password():
     else:
         user.password = generate_password_hash(password, method='scrypt')
         db.session.commit()
+        _keep_own_session(user)
         if requester_is_admin and int(getattr(user, 'id', 0) or 0) != int(requester_id or 0):
             logger.info(f'Successfully reset password for user {user.id} ({user.user}).')
         else:

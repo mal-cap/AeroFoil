@@ -14,6 +14,7 @@ import os, sys
 import shutil
 import logging
 import datetime
+import hashlib
 import threading
 import time
 import atexit
@@ -198,6 +199,11 @@ class User(UserMixin, db.Model):
     last_login_ip = db.Column(db.String)
     last_login_country = db.Column(db.String)
     last_login_country_code = db.Column(db.String)
+
+    def get_id(self):
+        # Sessions and remember-me cookies store this id, so a new password ends them all.
+        # The stored hash is salted, so its digest says nothing about the password.
+        return f'{self.id}:{hashlib.sha256(self.password.encode()).hexdigest()}'
 
     @property
     def is_admin(self):

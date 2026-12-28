@@ -56,6 +56,7 @@ class AuthPasswordChangeTests(unittest.TestCase):
                 patch('app.auth.current_user', fake_current_user),
                 patch('app.auth.User.query', user_query_stub),
                 patch('app.auth.db.session.commit') as commit_mock,
+                patch('app.auth.login_user') as login_mock,
             ):
                 response = handler()
 
@@ -63,6 +64,7 @@ class AuthPasswordChangeTests(unittest.TestCase):
         self.assertTrue(payload['success'])
         self.assertEqual(payload['errors'], [])
         commit_mock.assert_called_once()
+        login_mock.assert_called_once_with(db_user, remember=False)
         self.assertTrue(check_password_hash(db_user.password, 'new-secret'))
 
     def test_standard_user_cannot_change_other_users_password(self):

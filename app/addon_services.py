@@ -20,7 +20,7 @@ def current_viewer():
     if not has_request_context() or not current_user.is_authenticated:
         return None
     return {
-        "id": str(current_user.get_id()),
+        "id": str(current_user.id),
         "username": current_user.user,
         "is_admin": bool(current_user.is_admin),
         "permissions": [role for role in ("admin", "shop", "backup", "cheats")

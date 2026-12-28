@@ -2425,9 +2425,9 @@ def save_sync_access(f):
     return _save_sync_access
 
 @login_manager.user_loader
-def load_user(user_id):
-    # since the user_id is just the primary key of our user table, use it in the query for the user
-    return User.query.filter_by(id=user_id).first()
+def load_user(session_id):
+    user = User.query.filter_by(id=session_id.partition(':')[0]).first()
+    return user if user is not None and user.get_id() == session_id else None
 
 def reload_conf():
     global app_settings
