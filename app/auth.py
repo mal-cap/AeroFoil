@@ -1249,7 +1249,7 @@ def signup_post():
     return jsonify(resp)
 
 
-@auth_blueprint.route('/logout')
+@auth_blueprint.route('/logout', methods=['POST'])
 @login_required
 def logout():
     try:

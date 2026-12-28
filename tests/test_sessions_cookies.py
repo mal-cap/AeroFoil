@@ -111,6 +111,13 @@ class SessionLifetimeTests(unittest.TestCase):
         self.assertTrue(admin.patch('/api/user', json=edit).get_json()['success'])
         self.assertEqual(self.viewer(admin), 'example-admin')
 
+    def test_logout_needs_a_post(self):
+        client = self.sign_in('example-user')
+        self.assertEqual(client.get('/logout').status_code, 405)
+        self.assertEqual(self.viewer(client), 'example-user')
+        client.post('/logout')
+        self.assertSignedOut(client)
+
     def test_restart_with_environment_user_keeps_sessions(self):
         client = self.sign_in('example-admin')
         env = {'USER_ADMIN_NAME': 'example-admin', 'USER_ADMIN_PASSWORD': PASSWORD}
